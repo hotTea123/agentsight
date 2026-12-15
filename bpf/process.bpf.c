@@ -9,6 +9,7 @@
 
 #define S_IFMT 00170000
 #define S_IFREG 0100000
+#define S_IFIFO 0010000
 #define FMODE_READ 1
 #define FMODE_WRITE 2
 #define FMODE_EXEC 0x20
@@ -43,6 +44,13 @@ struct {
 	__type(value, u64);
 } file_open_dropped SEC(".maps");
 
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, u32);
+	__type(value, u64);
+} enhancement_dropped SEC(".maps");
+
 struct file_open_key {
 	u64 start_time;
 	u64 exec_id;
@@ -64,6 +72,7 @@ const volatile unsigned long long min_duration_ns = 0;
 
 #include "process_ext/bpf_common.h"
 #include "process_ext/python_async_context.h"
+#include "process_ext/bpf_span_file.h"
 #include "process_ext/bpf_file_descriptors.h"
 
 /* Bash readline uretprobe handler */
@@ -152,6 +161,13 @@ int handle_exec(struct trace_event_raw_sched_process_exec *ctx)
 	bpf_get_current_comm(&e->comm, sizeof(e->comm));
 
 	fname_off = ctx->__data_loc_filename & 0xFFFF;
+	if (trace_python_async_context && !(enhancement_event_mask & AS_SELECT_EXEC)) {
+		e->filename[0] = '\0';
+		e->full_command[0] = '\0';
+		e->exit_code = 0;
+		bpf_ringbuf_submit(e, 0);
+		return 0;
+	}
 	bpf_probe_read_str(&e->filename, sizeof(e->filename), (void *)ctx + fname_off);
 
 	/* Capture full command line with arguments from mm->arg_start */
@@ -218,15 +234,13 @@ int handle_exit(struct trace_event_raw_sched_process_template* ctx)
 	bool had_context = trace_python_async_context &&
 		bpf_map_lookup_elem(&python_process_spans, &pid) != NULL;
 	if (trace_python_async_context) {
-		bpf_map_delete_elem(&python_current_tasks, &id);
-		bpf_map_delete_elem(&python_copy_context_sources, &id);
-		bpf_map_delete_elem(&python_context_run_previous, &id);
+		python_context_reset_tid(id);
 		bpf_map_delete_elem(&pending_file_opens, &id);
-		bpf_map_delete_elem(&pending_file_dups, &id);
 		bpf_map_delete_elem(&write_ctx_map, &id);
 		if (pid == tid) {
 			invalidate_python_target(pid);
 			bpf_map_delete_elem(&python_process_spans, &pid);
+			bpf_map_delete_elem(&python_process_suppressed, &pid);
 		}
 	}
 
@@ -239,7 +253,7 @@ int handle_exit(struct trace_event_raw_sched_process_template* ctx)
 	tid = (u32)id;
 
 	/* Also clean pending entries for threads that never reach syscall exit. */
-	bpf_map_delete_elem(&pending_file_renames, &id);
+	bpf_map_delete_elem(&pending_file_events, &id);
 
 	/* ignore thread exits */
 	if (pid != tid)
@@ -317,9 +331,10 @@ int trace_openat(struct trace_event_raw_sys_enter *ctx)
 	dfd = (int)ctx->args[0];
 	filename = (const char *)ctx->args[1];
 	flags = (int)ctx->args[2];
-	track_file_open_enter(filename, flags);
-	if (trace_python_async_context && !has_python_tool_context())
-		return 0; /* Keep FD tracking, but only enqueue attributable opens. */
+	if (trace_python_async_context) {
+		track_file_open_enter(filename);
+		return span_open_enter(filename, flags, dfd, 1);
+	}
 
 	/* Read filename from user space */
 	if (bpf_probe_read_user_str(filepath, sizeof(filepath), filename) < 0)
@@ -375,9 +390,10 @@ int trace_open(struct trace_event_raw_sys_enter *ctx)
 	/* Get syscall arguments */
 	filename = (const char *)ctx->args[0];
 	flags = (int)ctx->args[1];
-	track_file_open_enter(filename, flags);
-	if (trace_python_async_context && !has_python_tool_context())
-		return 0;
+	if (trace_python_async_context) {
+		track_file_open_enter(filename);
+		return span_open_enter(filename, flags, -100, 0);
+	}
 
 	/* Read filename from user space */
 	if (bpf_probe_read_user_str(filepath, sizeof(filepath), filename) < 0)

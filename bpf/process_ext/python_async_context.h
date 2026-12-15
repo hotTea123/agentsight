@@ -39,20 +39,16 @@ static __always_inline bool python_context_enabled(void)
 		return false;
 	u32 zero = 0;
 	u32 *changed = bpf_map_lookup_elem(&python_target_changed, &zero);
-	return changed && !*changed;
+	return changed && !*changed; /* 保留了多少上游代码 */
 }
-
-struct python_current_task {
-	u64 task_id;
-	u8 source;
-	u8 reserved[7];
-};
 
 struct python_context_key {
 	u32 tgid;
 	u32 reserved;
 	u64 context_id;
 };
+
+#include "python_async_state.h"
 
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
@@ -69,10 +65,10 @@ struct {
 } python_current_tasks SEC(".maps");
 
 struct {
-	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, MAX_PYTHON_TASKS);
 	__type(key, struct python_task_key);
-	__type(value, u64);
+	__type(value, struct python_task_parent);
 } python_task_parents SEC(".maps");
 
 struct {
@@ -83,18 +79,39 @@ struct {
 } python_copy_context_sources SEC(".maps");
 
 struct {
-	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, MAX_PYTHON_TASKS);
 	__type(key, struct python_context_key);
-	__type(value, u64);
+	__type(value, struct python_context_task);
 } python_context_tasks SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, MAX_PYTHON_TASKS);
 	__type(key, u64);
-	__type(value, struct python_current_task);
+	__type(value, struct python_context_run_stack);
 } python_context_run_previous SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, MAX_PYTHON_TASKS);
+	__type(key, u64);
+	__type(value, u32);
+} python_context_suppressed SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, MAX_PYTHON_TASKS);
+	__type(key, u64);
+	__type(value, u32);
+} python_context_active SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, MAX_PYTHON_TASKS);
+	__type(key, u64);
+	__type(value, u8);
+} python_context_poisoned SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
@@ -103,7 +120,27 @@ struct {
 	__type(value, struct tool_span_context);
 } python_process_spans SEC(".maps");
 
-static __always_inline bool resolve_python_task_span(
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, MAX_TRACKED_PIDS);
+	__type(key, u32);
+	__type(value, u8);
+} python_process_suppressed SEC(".maps");
+
+static __always_inline void count_python_association_drop(void)
+{
+	u32 zero = 0;
+	u64 *count = bpf_map_lookup_elem(&enhancement_dropped, &zero);
+	if (count)
+		__sync_fetch_and_add(count, 1);
+}
+
+static __always_inline void python_context_disable_target(void);
+static __always_inline void python_context_poison(u64 pid_tgid);
+static __always_inline void python_context_reset_task(u64 pid_tgid);
+static __always_inline void python_context_reset_tid(u64 pid_tgid);
+
+static __always_inline int resolve_python_task_span(
 	u32 tgid,
 	u64 task_id,
 	struct tool_span_context *context,
@@ -118,57 +155,76 @@ static __always_inline bool resolve_python_task_span(
 			.tgid = tgid,
 			.task_id = candidate,
 		};
-			struct tool_span_stack *found = bpf_map_lookup_elem(&python_task_spans, &key);
-			if (found && found->depth > 0 && found->depth <= MAX_TOOL_BINDING_DEPTH) {
-				unsigned int top = (found->depth - 1) & (MAX_TOOL_BINDING_DEPTH - 1);
-				bpf_probe_read_kernel(context, sizeof(*context), &found->contexts[top]);
+		struct tool_span_stack *found = bpf_map_lookup_elem(&python_task_spans, &key);
+		if (found && (found->invalid || found->overflow_depth ||
+		    found->depth > MAX_TOOL_BINDING_DEPTH))
+			return -1;
+		if (found && found->depth > 0 && found->depth <= MAX_TOOL_BINDING_DEPTH) {
+			unsigned int top = (found->depth - 1) & (MAX_TOOL_BINDING_DEPTH - 1);
+			bpf_probe_read_kernel(context, sizeof(*context), &found->contexts[top]);
 			*bound_task_id = candidate;
 			if (depth > 0 && *source == ASYNC_CORRELATION_TASK)
 				*source = ASYNC_CORRELATION_TASK_PARENT;
-			return true;
+			return 1;
 		}
-		u64 *parent = bpf_map_lookup_elem(&python_task_parents, &key);
-		if (!parent || !*parent)
+		struct python_task_parent *parent = bpf_map_lookup_elem(&python_task_parents, &key);
+		if (!parent || !parent->parent_task_id)
 			break;
-		candidate = *parent;
+		if (parent->suppressed)
+			return -1;
+		candidate = parent->parent_task_id;
 	}
-	return false;
+	return 0;
 }
 
-static __always_inline bool current_python_span(
+static __always_inline int current_python_span(
 	struct tool_span_context *context,
 	u64 *task_id,
 	u64 *bound_task_id,
 	u8 *source)
 {
 	if (!python_context_enabled())
-		return false;
+		return 0;
 	u64 pid_tgid = bpf_get_current_pid_tgid();
 	u32 tgid = pid_tgid >> 32;
+	if (bpf_map_lookup_elem(&python_context_poisoned, &pid_tgid))
+		return -1;
+	u32 *context_active = bpf_map_lookup_elem(&python_context_active, &pid_tgid);
+	if (context_active && *context_active &&
+	    !bpf_map_lookup_elem(&python_context_run_previous, &pid_tgid))
+		return -1;
+	u32 *context_suppressed = bpf_map_lookup_elem(&python_context_suppressed, &pid_tgid);
+	if (context_suppressed && *context_suppressed)
+		return -1;
 	struct python_current_task *current =
 		bpf_map_lookup_elem(&python_current_tasks, &pid_tgid);
 
 	if (current) {
+		if (current->suppressed)
+			return -1;
 		u8 resolved_source = current->source;
 		*task_id = current->task_id;
-		if (resolve_python_task_span(
+		int resolved = resolve_python_task_span(
 			tgid,
 			current->task_id,
 			context,
 			bound_task_id,
-			&resolved_source)) {
+			&resolved_source);
+		if (resolved > 0)
 			*source = resolved_source;
-			return true;
-		}
+		if (resolved)
+			return resolved;
 	}
 
+	if (bpf_map_lookup_elem(&python_process_suppressed, &tgid))
+		return -1;
 	struct tool_span_context *process_context =
 		bpf_map_lookup_elem(&python_process_spans, &tgid);
 	if (!process_context)
-		return false;
+		return 0;
 	bpf_probe_read_kernel(context, sizeof(*context), process_context);
 	*source = ASYNC_CORRELATION_PROCESS;
-	return true;
+	return 1;
 }
 
 /* A child created by a correlated Python tool can execute and exit before
@@ -185,7 +241,7 @@ static __always_inline bool has_python_tool_context(void)
 
 	if (!trace_python_async_context)
 		return false;
-	return current_python_span(&context, &task_id, &bound_task_id, &source);
+	return current_python_span(&context, &task_id, &bound_task_id, &source) != 0;
 }
 
 static __always_inline void fill_python_async_context(struct event *event)
@@ -206,48 +262,31 @@ static __always_inline void fill_python_async_context(struct event *event)
 		&event->correlation_source);
 }
 
-static __noinline bool fill_python_correlated_file_context(
-	struct correlated_file_key *key)
-{
-	key->tid = (u32)bpf_get_current_pid_tgid();
-	key->task_id = 0;
-	key->bound_task_id = 0;
-	key->correlation_source = ASYNC_CORRELATION_NONE;
-	__builtin_memset(&key->tool_context, 0, sizeof(key->tool_context));
-
-	if (!trace_python_async_context)
-		return false;
-	return current_python_span(
-		&key->tool_context,
-		&key->task_id,
-		&key->bound_task_id,
-		&key->correlation_source);
-}
-
 static __always_inline void propagate_python_context_to_child(u32 child_pid)
 {
 	struct tool_span_context context = {};
 	u64 task_id = 0;
 	u64 bound_task_id = 0;
 	u8 source = ASYNC_CORRELATION_NONE;
-	bpf_map_delete_elem(&python_process_spans, &child_pid);
+	int spans_err = bpf_map_delete_elem(&python_process_spans, &child_pid);
+	int suppressed_err = bpf_map_delete_elem(&python_process_suppressed, &child_pid);
+	if ((spans_err && spans_err != -2) || (suppressed_err && suppressed_err != -2)) {
+		count_python_association_drop();
+		python_context_disable_target();
+		return;
+	}
 
 	if (!trace_python_async_context)
 		return;
-	if (current_python_span(&context, &task_id, &bound_task_id, &source))
-		bpf_map_update_elem(&python_process_spans, &child_pid, &context, BPF_ANY);
-}
-
-static __always_inline bool marker_span_id_matches(
-	const unsigned char left[SPAN_ID_SIZE],
-	const unsigned char right[SPAN_ID_SIZE])
-{
-#pragma unroll
-	for (int i = 0; i < SPAN_ID_SIZE; i++) {
-		if (left[i] != right[i])
-			return false;
+	int resolved = current_python_span(&context, &task_id, &bound_task_id, &source);
+	if (resolved > 0) {
+		if (bpf_map_update_elem(&python_process_spans, &child_pid, &context, BPF_ANY))
+			count_python_association_drop();
+	} else if (resolved < 0) {
+		u8 suppressed = 1;
+		if (bpf_map_update_elem(&python_process_suppressed, &child_pid, &suppressed, BPF_ANY))
+			count_python_association_drop();
 	}
-	return true;
 }
 
 SEC("uprobe")
@@ -276,14 +315,18 @@ int BPF_UPROBE(
 	struct tool_span_stack updated = {};
 	struct tool_span_stack *existing =
 		bpf_map_lookup_elem(&python_task_spans, &key);
-	if (existing)
-		bpf_probe_read_kernel(&updated, sizeof(updated), existing);
-	if (updated.depth >= MAX_TOOL_BINDING_DEPTH)
+	if (existing && bpf_probe_read_kernel(&updated, sizeof(updated), existing) < 0) {
+		count_python_association_drop();
+		python_context_disable_target();
 		return 0;
-	unsigned int next = updated.depth & (MAX_TOOL_BINDING_DEPTH - 1);
-	updated.contexts[next] = context;
-	updated.depth++;
-	bpf_map_update_elem(&python_task_spans, &key, &updated, BPF_ANY);
+	}
+	int suppressed = python_tool_stack_bind(&updated, &context);
+	if (suppressed)
+		count_python_association_drop();
+	if (bpf_map_update_elem(&python_task_spans, &key, &updated, BPF_ANY)) {
+		count_python_association_drop();
+		python_context_disable_target();
+	}
 	return 0;
 }
 
@@ -303,29 +346,28 @@ int BPF_UPROBE(
 	};
 	struct tool_span_stack *existing =
 		bpf_map_lookup_elem(&python_task_spans, &key);
-	if (!existing || existing->depth == 0 ||
-	    existing->depth > MAX_TOOL_BINDING_DEPTH)
+	if (!existing || existing->depth > MAX_TOOL_BINDING_DEPTH)
 		return 0;
 
 	struct tool_span_stack updated = {};
 	unsigned char requested_span_id[SPAN_ID_SIZE] = {};
 	if (bpf_probe_read_kernel(&updated, sizeof(updated), existing) < 0 ||
-	    bpf_probe_read_user(requested_span_id, SPAN_ID_SIZE, span_id) < 0)
+	    bpf_probe_read_user(requested_span_id, SPAN_ID_SIZE, span_id) < 0) {
+		count_python_association_drop();
+		python_context_disable_target();
 		return 0;
-	/* The verifier cannot carry the map-value range proof across the helper
-	 * copy into stack memory. Re-prove the bound on the copied value before
-	 * using it as an array index.
-	 */
-	if (updated.depth == 0 || updated.depth > MAX_TOOL_BINDING_DEPTH)
+	}
+	if (!python_tool_stack_unbind(&updated, requested_span_id))
 		return 0;
-	unsigned int top = (updated.depth - 1) & (MAX_TOOL_BINDING_DEPTH - 1);
-	if (!marker_span_id_matches(updated.contexts[top].span_id, requested_span_id))
-		return 0;
-	updated.depth = top;
-	if (updated.depth == 0)
-		bpf_map_delete_elem(&python_task_spans, &key);
+	int err;
+	if (!updated.depth && !updated.overflow_depth && !updated.invalid)
+		err = bpf_map_delete_elem(&python_task_spans, &key);
 	else
-		bpf_map_update_elem(&python_task_spans, &key, &updated, BPF_ANY);
+		err = bpf_map_update_elem(&python_task_spans, &key, &updated, BPF_ANY);
+	if (err) {
+		count_python_association_drop();
+		python_context_disable_target();
+	}
 	return 0;
 }
 
@@ -333,11 +375,15 @@ SEC("uprobe")
 int BPF_UPROBE(python_task_step_enter, void *task)
 {
 	u64 pid_tgid = bpf_get_current_pid_tgid();
+	python_context_reset_task(pid_tgid);
 	struct python_current_task current = {
 		.task_id = (u64)task,
 		.source = ASYNC_CORRELATION_TASK,
 	};
-	bpf_map_update_elem(&python_current_tasks, &pid_tgid, &current, BPF_ANY);
+	if (bpf_map_update_elem(&python_current_tasks, &pid_tgid, &current, BPF_ANY)) {
+		count_python_association_drop();
+		python_context_disable_target();
+	}
 	return 0;
 }
 
@@ -345,7 +391,7 @@ SEC("uretprobe")
 int BPF_URETPROBE(python_task_step_exit)
 {
 	u64 pid_tgid = bpf_get_current_pid_tgid();
-	bpf_map_delete_elem(&python_current_tasks, &pid_tgid);
+	python_context_reset_task(pid_tgid);
 	return 0;
 }
 
@@ -353,15 +399,33 @@ SEC("uprobe")
 int BPF_UPROBE(python_task_init_enter, void *task)
 {
 	u64 pid_tgid = bpf_get_current_pid_tgid();
-	struct python_current_task *current =
-		bpf_map_lookup_elem(&python_current_tasks, &pid_tgid);
-	if (!current || !current->task_id)
-		return 0;
 	struct python_task_key child = {
 		.tgid = pid_tgid >> 32,
 		.task_id = (u64)task,
 	};
-	bpf_map_update_elem(&python_task_parents, &child, &current->task_id, BPF_ANY);
+	int spans_err = bpf_map_delete_elem(&python_task_spans, &child);
+	int parent_err = bpf_map_delete_elem(&python_task_parents, &child);
+	if ((spans_err && spans_err != -2) || (parent_err && parent_err != -2)) {
+		count_python_association_drop();
+		python_context_disable_target();
+		return 0;
+	}
+	struct python_current_task *current =
+		bpf_map_lookup_elem(&python_current_tasks, &pid_tgid);
+	if (!current || !current->task_id)
+		return 0;
+	struct tool_span_context context = {};
+	u64 task_id = 0, bound_task_id = 0;
+	u8 source = ASYNC_CORRELATION_NONE;
+	int resolved = current_python_span(&context, &task_id, &bound_task_id, &source);
+	struct python_task_parent parent = {
+		.parent_task_id = current->task_id,
+		.suppressed = resolved < 0 || current->suppressed,
+	};
+	if (bpf_map_update_elem(&python_task_parents, &child, &parent, BPF_ANY)) {
+		count_python_association_drop();
+		python_context_disable_target();
+	}
 	return 0;
 }
 
@@ -371,8 +435,27 @@ int BPF_UPROBE(python_copy_context_enter)
 	u64 pid_tgid = bpf_get_current_pid_tgid();
 	struct python_current_task *current =
 		bpf_map_lookup_elem(&python_current_tasks, &pid_tgid);
+	struct python_current_task source = {};
 	if (current)
-		bpf_map_update_elem(&python_copy_context_sources, &pid_tgid, current, BPF_ANY);
+		source = *current;
+	struct tool_span_context context = {};
+	u64 task_id = 0, bound_task_id = 0;
+	u8 correlation_source = ASYNC_CORRELATION_NONE;
+	int resolved = current_python_span(
+		&context, &task_id, &bound_task_id, &correlation_source);
+	source.suppressed = resolved < 0;
+	if (current || resolved < 0) {
+		if (bpf_map_update_elem(&python_copy_context_sources, &pid_tgid, &source, BPF_ANY)) {
+			count_python_association_drop();
+			python_context_disable_target();
+		}
+	} else {
+		int err = bpf_map_delete_elem(&python_copy_context_sources, &pid_tgid);
+		if (err && err != -2) {
+			count_python_association_drop();
+			python_context_disable_target();
+		}
+	}
 	return 0;
 }
 
@@ -382,39 +465,198 @@ int BPF_URETPROBE(python_copy_context_exit, void *context)
 	u64 pid_tgid = bpf_get_current_pid_tgid();
 	struct python_current_task *source =
 		bpf_map_lookup_elem(&python_copy_context_sources, &pid_tgid);
-	if (source && context) {
+	if (context) {
 		struct python_context_key key = {
 			.tgid = pid_tgid >> 32,
 			.context_id = (u64)context,
 		};
-		bpf_map_update_elem(&python_context_tasks, &key, &source->task_id, BPF_ANY);
+		if (source) {
+			struct python_context_task context_task = {
+				.task_id = source->task_id,
+				.suppressed = source->suppressed,
+			};
+			if (bpf_map_update_elem(&python_context_tasks, &key, &context_task, BPF_ANY)) {
+				int err = bpf_map_delete_elem(&python_context_tasks, &key);
+				count_python_association_drop();
+				python_context_poison(pid_tgid);
+				python_context_disable_target();
+				if (err && err != -2)
+					count_python_association_drop();
+			}
+		} else {
+			int err = bpf_map_delete_elem(&python_context_tasks, &key);
+			if (err && err != -2) {
+				count_python_association_drop();
+				python_context_disable_target();
+			}
+		}
 	}
-	bpf_map_delete_elem(&python_copy_context_sources, &pid_tgid);
+	int err = bpf_map_delete_elem(&python_copy_context_sources, &pid_tgid);
+	if (err && err != -2) {
+		count_python_association_drop();
+		python_context_disable_target();
+	}
 	return 0;
+}
+
+static __always_inline void python_context_disable_target(void)
+{
+	u32 zero = 0;
+	u32 *changed = bpf_map_lookup_elem(&python_target_changed, &zero);
+	if (changed)
+		*changed = 1;
+}
+
+static __always_inline void python_context_poison(u64 pid_tgid)
+{
+	u8 poisoned = 1;
+	if (bpf_map_update_elem(&python_context_poisoned, &pid_tgid, &poisoned, BPF_ANY))
+		python_context_disable_target();
+}
+
+static __always_inline void python_context_reset_task(u64 pid_tgid)
+{
+	int err = bpf_map_delete_elem(&python_current_tasks, &pid_tgid);
+	if (err && err != -2) {
+		count_python_association_drop();
+		python_context_disable_target();
+	}
+}
+
+static __always_inline void python_context_reset_tid(u64 pid_tgid)
+{
+	bool failed = false;
+	int err;
+#define RESET_PYTHON_TID_MAP(map_name) do { \
+	err = bpf_map_delete_elem(&(map_name), &pid_tgid); \
+	if (err && err != -2) \
+		failed = true; \
+} while (0)
+	RESET_PYTHON_TID_MAP(python_current_tasks);
+	RESET_PYTHON_TID_MAP(python_copy_context_sources);
+	RESET_PYTHON_TID_MAP(python_context_run_previous);
+	RESET_PYTHON_TID_MAP(python_context_suppressed);
+	RESET_PYTHON_TID_MAP(python_context_active);
+	RESET_PYTHON_TID_MAP(python_context_poisoned);
+#undef RESET_PYTHON_TID_MAP
+	if (failed) {
+		count_python_association_drop();
+		python_context_disable_target();
+	}
+}
+
+static __always_inline void python_context_active_enter(u64 pid_tgid)
+{
+	u32 *existing = bpf_map_lookup_elem(&python_context_active, &pid_tgid);
+	u32 depth = existing ? *existing + 1 : 1;
+	if (bpf_map_update_elem(&python_context_active, &pid_tgid, &depth, BPF_ANY))
+		python_context_poison(pid_tgid);
+}
+
+static __always_inline void python_context_active_exit(u64 pid_tgid)
+{
+	u32 *existing = bpf_map_lookup_elem(&python_context_active, &pid_tgid);
+	if (!existing || !*existing) {
+		python_context_poison(pid_tgid);
+		return;
+	}
+	if (*existing > 1) {
+		u32 depth = *existing - 1;
+		if (bpf_map_update_elem(&python_context_active, &pid_tgid, &depth, BPF_ANY))
+			python_context_poison(pid_tgid);
+	} else {
+		int err = bpf_map_delete_elem(&python_context_active, &pid_tgid);
+		if (err && err != -2)
+			python_context_poison(pid_tgid);
+	}
+}
+
+static __always_inline void python_context_suppress_enter(u64 pid_tgid)
+{
+	u32 *existing = bpf_map_lookup_elem(&python_context_suppressed, &pid_tgid);
+	u32 depth = existing ? *existing + 1 : 1;
+	if (bpf_map_update_elem(&python_context_suppressed, &pid_tgid, &depth, BPF_ANY)) {
+		count_python_association_drop();
+		python_context_poison(pid_tgid);
+	}
+}
+
+static __always_inline void python_context_suppress_exit(u64 pid_tgid)
+{
+	u32 *existing = bpf_map_lookup_elem(&python_context_suppressed, &pid_tgid);
+	if (!existing || !*existing) {
+		python_context_poison(pid_tgid);
+		return;
+	}
+	if (*existing > 1) {
+		u32 depth = *existing - 1;
+		if (bpf_map_update_elem(&python_context_suppressed, &pid_tgid, &depth, BPF_ANY))
+			python_context_poison(pid_tgid);
+	} else {
+		int err = bpf_map_delete_elem(&python_context_suppressed, &pid_tgid);
+		if (err && err != -2)
+			python_context_poison(pid_tgid);
+	}
 }
 
 SEC("uprobe")
 int BPF_UPROBE(python_context_run_enter, void *context)
 {
 	u64 pid_tgid = bpf_get_current_pid_tgid();
+	struct python_context_run_stack *previous_stack =
+		bpf_map_lookup_elem(&python_context_run_previous, &pid_tgid);
+	u32 *previous_active = bpf_map_lookup_elem(&python_context_active, &pid_tgid);
+	if (!previous_stack && (!previous_active || !*previous_active)) {
+		int err = bpf_map_delete_elem(&python_context_poisoned, &pid_tgid);
+		if (err && err != -2) {
+			count_python_association_drop();
+			python_context_disable_target();
+		}
+	}
+	python_context_active_enter(pid_tgid);
 	struct python_context_key key = {
 		.tgid = pid_tgid >> 32,
 		.context_id = (u64)context,
 	};
-	u64 *source_task = bpf_map_lookup_elem(&python_context_tasks, &key);
-	if (!source_task)
+	struct python_context_task *source_task = bpf_map_lookup_elem(&python_context_tasks, &key);
+	struct python_context_run_stack updated = {};
+	struct python_context_run_stack *existing =
+		bpf_map_lookup_elem(&python_context_run_previous, &pid_tgid);
+	if (existing && bpf_probe_read_kernel(&updated, sizeof(updated), existing) < 0) {
+		python_context_poison(pid_tgid);
 		return 0;
+	}
 	struct python_current_task *previous =
 		bpf_map_lookup_elem(&python_current_tasks, &pid_tgid);
-	if (previous)
-		bpf_map_update_elem(&python_context_run_previous, &pid_tgid, previous, BPF_ANY);
-	else
-		bpf_map_delete_elem(&python_context_run_previous, &pid_tgid);
-	struct python_current_task current = {
-		.task_id = *source_task,
-		.source = ASYNC_CORRELATION_PY_CONTEXT,
-	};
-	bpf_map_update_elem(&python_current_tasks, &pid_tgid, &current, BPF_ANY);
+	int pushed = python_context_stack_push(&updated, previous);
+	if (pushed < 0) {
+		python_context_poison(pid_tgid);
+		count_python_association_drop();
+		return 0;
+	}
+	if (!pushed) {
+		python_context_suppress_enter(pid_tgid);
+		count_python_association_drop();
+	}
+	if (bpf_map_update_elem(&python_context_run_previous, &pid_tgid, &updated, BPF_ANY)) {
+		int err = bpf_map_delete_elem(&python_context_run_previous, &pid_tgid);
+		count_python_association_drop();
+		python_context_poison(pid_tgid);
+		if (err && err != -2)
+			python_context_disable_target();
+		return 0;
+	}
+	if (pushed > 0 && source_task) {
+		struct python_current_task current = {
+			.task_id = source_task->task_id,
+			.source = ASYNC_CORRELATION_PY_CONTEXT,
+			.suppressed = source_task->suppressed,
+		};
+		if (bpf_map_update_elem(&python_current_tasks, &pid_tgid, &current, BPF_ANY)) {
+			count_python_association_drop();
+			python_context_poison(pid_tgid);
+		}
+	}
 	return 0;
 }
 
@@ -422,13 +664,46 @@ SEC("uretprobe")
 int BPF_URETPROBE(python_context_run_exit)
 {
 	u64 pid_tgid = bpf_get_current_pid_tgid();
-	struct python_current_task *previous =
+	struct python_context_run_stack *existing =
 		bpf_map_lookup_elem(&python_context_run_previous, &pid_tgid);
-	if (previous)
-		bpf_map_update_elem(&python_current_tasks, &pid_tgid, previous, BPF_ANY);
-	else
-		bpf_map_delete_elem(&python_current_tasks, &pid_tgid);
-	bpf_map_delete_elem(&python_context_run_previous, &pid_tgid);
+	if (!existing) {
+		python_context_poison(pid_tgid);
+		return 0;
+	}
+	struct python_context_run_stack updated = {};
+	if (bpf_probe_read_kernel(&updated, sizeof(updated), existing) < 0) {
+		python_context_poison(pid_tgid);
+		return 0;
+	}
+	struct python_context_run_frame frame = {};
+	int popped = python_context_stack_pop(&updated, &frame);
+	if (popped < 0) {
+		python_context_poison(pid_tgid);
+		return 0;
+	}
+	if (!popped) {
+		python_context_suppress_exit(pid_tgid);
+	} else if (frame.had_previous) {
+		if (bpf_map_update_elem(&python_current_tasks, &pid_tgid, &frame.previous, BPF_ANY))
+			python_context_poison(pid_tgid);
+	} else {
+		int err = bpf_map_delete_elem(&python_current_tasks, &pid_tgid);
+		if (err && err != -2)
+			python_context_poison(pid_tgid);
+	}
+	if (updated.depth || updated.no_op_depth) {
+		if (bpf_map_update_elem(&python_context_run_previous, &pid_tgid, &updated, BPF_ANY)) {
+			python_context_poison(pid_tgid);
+			return 0;
+		}
+	} else {
+		int err = bpf_map_delete_elem(&python_context_run_previous, &pid_tgid);
+		if (err && err != -2) {
+			python_context_poison(pid_tgid);
+			return 0;
+		}
+	}
+	python_context_active_exit(pid_tgid);
 	return 0;
 }
 

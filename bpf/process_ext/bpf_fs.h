@@ -79,15 +79,33 @@ static __noinline int agg_path_event(const char *user_path, u32 event_type)
 
 /* --- unlink / unlinkat → FILE_DELETE --- */
 
+static __always_inline int span_path_enter(const char *path, unsigned int kind,
+	unsigned int variant, int dirfd, long value)
+{
+	struct event *e = span_file_begin(kind, variant);
+	if (e) {
+		e->file_result.dirfd = dirfd;
+		if (kind == AS_FILE_TRUNCATE) e->file_result.length = value;
+		else e->file_result.flags = value;
+	}
+	return span_file_save(e, path);
+}
+
 SEC("tp/syscalls/sys_enter_unlinkat")
 int trace_unlinkat(struct trace_event_raw_sys_enter *ctx)
 {
+	if (trace_python_async_context)
+		return span_path_enter((const char *)ctx->args[1],
+			(ctx->args[2] & 0x200) ? AS_DIR_DELETE : AS_FILE_DELETE,
+			1, ctx->args[0], ctx->args[2]);
 	return agg_path_event((const char *)ctx->args[1], EVENT_TYPE_FILE_DELETE);
 }
 
 SEC("tp/syscalls/sys_enter_unlink")
 int trace_unlink(struct trace_event_raw_sys_enter *ctx)
 {
+	if (trace_python_async_context)
+		return span_path_enter((const char *)ctx->args[0], AS_FILE_DELETE, 0, -100, 0);
 	return agg_path_event((const char *)ctx->args[0], EVENT_TYPE_FILE_DELETE);
 }
 
@@ -97,13 +115,15 @@ static __always_inline int trace_rename_enter_common(
 {
 	if (!trace_fs_mutations)
 		return 0;
+	if (trace_python_async_context && !(enhancement_event_mask & AS_SELECT_RENAME))
+		return 0;
 	if (!is_scope_tracked() || (!is_event_tracked() && !has_python_tool_context()))
 		return 0;
 
 	u64 id = bpf_get_current_pid_tgid();
-	bpf_map_delete_elem(&pending_file_renames, &id);
+	bpf_map_delete_elem(&pending_file_events, &id);
 	u32 zero = 0;
-	struct event *event = bpf_map_lookup_elem(&rename_event_scratch, &zero);
+	struct event *event = bpf_map_lookup_elem(&file_event_scratch, &zero);
 	if (!event)
 		return 0;
 	/* The upstream file-open union is now >4 KiB. Only initialize fields
@@ -131,7 +151,7 @@ static __always_inline int trace_rename_enter_common(
 	if (old_len <= 0 || old_len >= MAX_FILENAME_LEN ||
 	    new_len <= 0 || new_len >= MAX_FILENAME_LEN)
 		return 0;
-	if (bpf_map_update_elem(&pending_file_renames, &id, event, BPF_ANY) < 0) {
+	if (bpf_map_update_elem(&pending_file_events, &id, event, BPF_ANY) < 0) {
 		u64 *overflow = bpf_map_lookup_elem(&agg_overflow_count, &zero);
 		if (overflow)
 			__sync_fetch_and_add(overflow, 1);
@@ -142,14 +162,14 @@ static __always_inline int trace_rename_enter_common(
 static __always_inline int trace_rename_exit_common(long result)
 {
 	u64 id = bpf_get_current_pid_tgid();
-	struct event *pending = bpf_map_lookup_elem(&pending_file_renames, &id);
-	if (!pending)
+	struct event *pending = bpf_map_lookup_elem(&pending_file_events, &id);
+	if (!pending || pending->type != EVENT_TYPE_FILE_RENAME_RESULT)
 		return 0;
 	struct event *event = bpf_ringbuf_reserve(&rb, sizeof(*event), 0);
 	if (event) {
 		if (bpf_probe_read_kernel(event, sizeof(*event), pending) < 0) {
 			bpf_ringbuf_discard(event, 0);
-			bpf_map_delete_elem(&pending_file_renames, &id);
+			bpf_map_delete_elem(&pending_file_events, &id);
 			return 0;
 		}
 		event->file_rename.result = result;
@@ -158,7 +178,7 @@ static __always_inline int trace_rename_exit_common(long result)
 	} else {
 		count_python_ring_drop();
 	}
-	bpf_map_delete_elem(&pending_file_renames, &id);
+	bpf_map_delete_elem(&pending_file_events, &id);
 	return 0;
 }
 
@@ -211,18 +231,27 @@ int trace_renameat2_exit(struct trace_event_raw_sys_exit *ctx)
 SEC("tp/syscalls/sys_enter_mkdirat")
 int trace_mkdirat(struct trace_event_raw_sys_enter *ctx)
 {
+	if (trace_python_async_context)
+		return span_path_enter((const char *)ctx->args[1], AS_DIR_CREATE, 1, ctx->args[0], ctx->args[2]);
 	return agg_path_event((const char *)ctx->args[1], EVENT_TYPE_DIR_CREATE);
 }
 
 SEC("tp/syscalls/sys_enter_mkdir")
 int trace_mkdir(struct trace_event_raw_sys_enter *ctx)
 {
+	if (trace_python_async_context)
+		return span_path_enter((const char *)ctx->args[0], AS_DIR_CREATE, 0, -100, ctx->args[1]);
 	return agg_path_event((const char *)ctx->args[0], EVENT_TYPE_DIR_CREATE);
 }
 
 SEC("tp/syscalls/sys_enter_ftruncate")
 int trace_ftruncate(struct trace_event_raw_sys_enter *ctx)
 {
+	if (trace_python_async_context) {
+		struct event *e = span_file_fd_begin(AS_FILE_TRUNCATE, ctx->args[0], 1);
+		if (e) e->file_result.length = ctx->args[1];
+		return span_file_save(e, NULL);
+	}
 	if (!trace_fs_mutations)
 		return 0;
 	if (!is_event_tracked())
@@ -238,6 +267,30 @@ int trace_ftruncate(struct trace_event_raw_sys_enter *ctx)
 	update_agg_map(&key, 1, 0);
 	return 0;
 }
+
+SEC("tp/syscalls/sys_enter_truncate")
+int trace_truncate(struct trace_event_raw_sys_enter *ctx)
+{
+	return span_path_enter((const char *)ctx->args[0], AS_FILE_TRUNCATE, 0, -100, ctx->args[1]);
+}
+
+SEC("tp/syscalls/sys_enter_rmdir")
+int trace_rmdir(struct trace_event_raw_sys_enter *ctx)
+{
+	return span_path_enter((const char *)ctx->args[0], AS_DIR_DELETE, 0, -100, 0);
+}
+
+#define SPAN_PATH_EXIT(name) \
+SEC("tp/syscalls/sys_exit_" #name) \
+int trace_##name##_exit(struct trace_event_raw_sys_exit *ctx) { return span_file_end(ctx->ret); }
+SPAN_PATH_EXIT(unlink)
+SPAN_PATH_EXIT(unlinkat)
+SPAN_PATH_EXIT(mkdir)
+SPAN_PATH_EXIT(mkdirat)
+SPAN_PATH_EXIT(rmdir)
+SPAN_PATH_EXIT(truncate)
+SPAN_PATH_EXIT(ftruncate)
+#undef SPAN_PATH_EXIT
 
 SEC("tp/syscalls/sys_enter_chdir")
 int trace_chdir(struct trace_event_raw_sys_enter *ctx)

@@ -1,4 +1,4 @@
-/* AgentSight tool-span evidence ABI v2. See README.md for ownership and threading rules. */
+/* AgentSight tool-span evidence ABI v4. See README.md for ownership and threading rules. */
 
 #ifndef AGENTSIGHT_H
 #define AGENTSIGHT_H
@@ -11,7 +11,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-#define AGENTSIGHT_ABI_VERSION 2
+#define AGENTSIGHT_ABI_VERSION 4
 
 #define AGENTSIGHT_EVENT_FILE_OPEN 1
 
@@ -20,6 +20,41 @@
 #define AGENTSIGHT_EVENT_FILE_RENAME 3
 
 #define AGENTSIGHT_EVENT_PROCESS_EXEC 4
+
+#define AGENTSIGHT_EVENT_FILE_DELETE 5
+
+#define AGENTSIGHT_EVENT_DIR_CREATE 6
+
+#define AGENTSIGHT_EVENT_DIR_DELETE 7
+
+#define AGENTSIGHT_EVENT_FILE_TRUNCATE 8
+
+#define AGENTSIGHT_EVENT_FILE_READ 9
+
+/**
+ * Selection bits, NOT event type numbers. Combine with bitwise OR.
+ */
+#define AGENTSIGHT_SELECT_FILE_OPEN 1
+
+#define AGENTSIGHT_SELECT_FILE_WRITE 2
+
+#define AGENTSIGHT_SELECT_FILE_RENAME 4
+
+#define AGENTSIGHT_SELECT_PROCESS_EXEC 8
+
+#define AGENTSIGHT_SELECT_FILE_DELETE 16
+
+#define AGENTSIGHT_SELECT_DIR_CREATE 32
+
+#define AGENTSIGHT_SELECT_DIR_DELETE 64
+
+#define AGENTSIGHT_SELECT_FILE_TRUNCATE 128
+
+#define AGENTSIGHT_SELECT_FILE_READ 256
+
+#define AGENTSIGHT_SELECT_DEFAULT 255
+
+#define AGENTSIGHT_SELECT_ALL 511
 
 #define AGENTSIGHT_STATE_INITIALIZED 0
 
@@ -67,32 +102,6 @@
 typedef struct AgentsightHandle AgentsightHandle;
 
 /**
- * Zero-initialize, then set struct_size, abi_version and required fields.
- * Strings are borrowed for set_config only; the library copies them.
- */
-typedef struct AgentsightConfig {
-  uint32_t struct_size;
-  uint32_t abi_version;
-  /**
-   * Zero selects 1024 events. Maximum 65536.
-   */
-  uint32_t queue_capacity;
-  /**
-   * Zero selects 1000 ms. Supported range: 100..60000 ms.
-   */
-  uint32_t discovery_interval_ms;
-  /**
-   * Zero selects 16 MiB. Bounds queued payload + event metadata, not all RSS.
-   */
-  uint64_t max_queue_bytes;
-  /**
-   * NULL/empty selects /proc. Requires the host PID namespace, not merely a
-   * host procfs bind mount. No implicit command-name or time-window matching.
-   */
-  const char *procfs_root;
-} AgentsightConfig;
-
-/**
  * Immutable owned event. Release exactly once with agentsight_free_event.
  * IDs are bytes in network order, NOT strings. JSON retains operation details.
  */
@@ -104,7 +113,8 @@ typedef struct AgentsightEvent {
   uint32_t pid;
   uint32_t tid;
   /**
-   * Kernel CLOCK_MONOTONIC timestamp; not a Unix timestamp.
+   * Kernel CLOCK_MONOTONIC timestamp; not Unix time. For schema 3 read/write
+   * aggregates this is the earliest syscall entry in this record.
    */
   uint64_t timestamp_ns;
   /**
@@ -112,7 +122,9 @@ typedef struct AgentsightEvent {
    */
   uint64_t wall_time_ns;
   /**
-   * Zero means unavailable, not a measured zero-duration operation.
+   * Schema 3 read/write: latest return minus earliest entry, INCLUDING gaps.
+   * Payload syscall_time_sum_ns is the separate sum EXCLUDING between-call gaps.
+   * Other timed file results: entry-to-return latency. Zero means unavailable.
    */
   uint64_t duration_ns;
   uint8_t trace_id[16];
@@ -189,9 +201,10 @@ uint32_t agentsight_abi_version(void);
 int32_t agentsight_init(struct AgentsightHandle **out);
 
 /**
- * Copies configuration. Allowed only with no worker and an empty event queue.
+ * Loads and copies an absolute JSON configuration file. No hot reload.
+ * Allowed only with no worker and an empty event queue.
  */
-int32_t agentsight_set_config(struct AgentsightHandle *h, const struct AgentsightConfig *config);
+int32_t agentsight_set_config(struct AgentsightHandle *h, const char *config_path);
 
 /**
  * Starts the discovery worker, even if Jiuwen is absent. Success is NOT target readiness.

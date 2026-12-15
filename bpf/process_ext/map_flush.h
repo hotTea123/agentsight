@@ -10,11 +10,45 @@
 #include <unistd.h>
 #include <stdbool.h>
 #include <limits.h>
+#include <errno.h>
 #include <bpf/libbpf.h>
 #include <bpf/bpf.h>
 #include "process_ext/types.h"
 #include "jsonl.h"
 #include "process_ext/python_async_userspace.h"
+
+static bool print_span_file_json(const struct event *e)
+{
+	if (e->type != EVENT_TYPE_FILE_RESULT || e->correlation_source == ASYNC_CORRELATION_NONE)
+		return false;
+	const char *name, *syscall;
+	unsigned int v = e->file_result.variant;
+	switch (e->file_result.kind) {
+	case AS_FILE_OPEN: name = "FILE_OPEN"; syscall = v == 2 ? "openat2" : v == 1 ? "openat" : "open"; break;
+	case AS_FILE_DELETE: name = "FILE_DELETE"; syscall = v ? "unlinkat" : "unlink"; break;
+	case AS_DIR_CREATE: name = "DIR_CREATE"; syscall = v ? "mkdirat" : "mkdir"; break;
+	case AS_DIR_DELETE: name = "DIR_DELETE"; syscall = v ? "unlinkat" : "rmdir"; break;
+	case AS_FILE_TRUNCATE: name = "FILE_TRUNCATE"; syscall = v == 4 ? "openat2" : v == 3 ? "openat" : v == 2 ? "open" : v == 1 ? "ftruncate" : "truncate"; break;
+	default: return false;
+	}
+	char path[MAX_FILENAME_LEN * 6 + 1], comm[TASK_COMM_LEN * 6 + 1];
+	json_escape(e->file_result.filepath, path, sizeof(path));
+	json_escape(e->comm, comm, sizeof(comm));
+	as_output_printf("{\"timestamp\":%llu,\"event\":\"%s\",\"pid\":%d,\"comm\":\"%s\","
+		"\"filepath\":\"%s\",\"dirfd\":%d,\"fd\":%d,\"flags\":%llu,\"count\":1,"
+		"\"syscall_name\":\"%s\",\"syscall_return\":%lld,\"syscall_errno\":%lld,"
+		"\"outcome\":\"%s\",\"duration_ns\":%llu",
+		e->timestamp_ns, name, e->pid, comm, path, e->file_result.dirfd,
+		e->file_result.kind == AS_FILE_OPEN && e->file_result.result >= 0 ? (int)e->file_result.result : e->file_result.fd,
+		e->file_result.flags, syscall, e->file_result.result,
+		e->file_result.result < 0 ? -e->file_result.result : 0,
+		e->file_result.result < 0 ? "error" : "success", e->duration_ns);
+	if (e->file_result.kind == AS_FILE_TRUNCATE)
+		as_output_printf(",\"requested_length\":%lld", e->file_result.length);
+	print_python_async_context(e);
+	as_output_printf("}\n");
+	return true;
+}
 
 static bool print_file_rename_json(const struct event *event)
 {
@@ -116,38 +150,13 @@ static bool endpoint_address(const char *endpoint, char *address, size_t size)
 	return true;
 }
 
-static const char *aggregate_correlation_source_name(unsigned char source)
-{
-	switch (source) {
-	case ASYNC_CORRELATION_TASK:        return "task";
-	case ASYNC_CORRELATION_TASK_PARENT: return "task_parent";
-	case ASYNC_CORRELATION_PY_CONTEXT:  return "py_context";
-	case ASYNC_CORRELATION_PROCESS:     return "process";
-	default:                            return "none";
-	}
-}
-
-static void aggregate_bytes_to_hex(
-	const unsigned char *bytes,
-	size_t length,
-	char *output)
-{
-	static const char digits[] = "0123456789abcdef";
-
-	for (size_t i = 0; i < length; i++) {
-		output[i * 2] = digits[bytes[i] >> 4];
-		output[i * 2 + 1] = digits[bytes[i] & 0xf];
-	}
-	output[length * 2] = '\0';
-}
-
 static void print_aggregate_python_context(const struct correlated_file_key *key)
 {
 	char trace_id[TRACE_ID_SIZE * 2 + 1];
 	char span_id[SPAN_ID_SIZE * 2 + 1];
 
-	aggregate_bytes_to_hex(key->tool_context.trace_id, TRACE_ID_SIZE, trace_id);
-	aggregate_bytes_to_hex(key->tool_context.span_id, SPAN_ID_SIZE, span_id);
+	bytes_to_hex(key->tool_context.trace_id, TRACE_ID_SIZE, trace_id);
+	bytes_to_hex(key->tool_context.span_id, SPAN_ID_SIZE, span_id);
 	as_output_printf(",\"tid\":%u", key->tid);
 	as_output_printf(",\"agentsight_trace_id\":\"%s\"", trace_id);
 	as_output_printf(",\"agentsight_parent_span_id\":\"%s\"", span_id);
@@ -157,44 +166,47 @@ static void print_aggregate_python_context(const struct correlated_file_key *key
 	as_output_printf(",\"agentsight_bound_task_id\":\"%016llx\"",
 	       (unsigned long long)key->bound_task_id);
 	as_output_printf(",\"agentsight_correlation_source\":\"%s\"",
-	       aggregate_correlation_source_name(key->correlation_source));
+	       python_async_source_name(key->correlation_source));
 }
 
 static bool print_correlated_file_json(
 	const struct correlated_file_key *key,
-	const struct agg_value *val)
+	const struct correlated_file_value *val)
 {
 	if (key->correlation_source == ASYNC_CORRELATION_NONE)
 		return false;
-	if (key->event_type != EVENT_TYPE_WRITE &&
-	    key->event_type != EVENT_TYPE_FILE_RENAME)
+	if (key->event_type != EVENT_TYPE_WRITE && key->event_type != EVENT_TYPE_READ)
 		return false;
 
 	char comm_esc[TASK_COMM_LEN * 2 + 1];
 	char source_esc[MAX_FILENAME_LEN * 2 + 1];
-	char destination_esc[MAX_FILENAME_LEN * 2 + 1];
 	json_escape(val->comm, comm_esc, sizeof(comm_esc));
 	json_escape(key->filepath, source_esc, sizeof(source_esc));
-	json_escape(val->extra, destination_esc, sizeof(destination_esc));
 
 	as_output_printf("{\"timestamp\":%llu,\"event\":\"%s\","
 	       "\"comm\":\"%s\",\"pid\":%u",
-	       (unsigned long long)val->last_ts,
-	       key->event_type == EVENT_TYPE_WRITE ? "FILE_WRITE" : "FILE_RENAME",
+	       (unsigned long long)(val->timed_count == val->count ? val->first_ts : val->last_ts),
+	       key->event_type == EVENT_TYPE_WRITE ? "FILE_WRITE" : "FILE_READ",
 	       comm_esc,
 	       key->pid);
-	if (key->event_type == EVENT_TYPE_WRITE) {
-		as_output_printf(",\"filepath\":\"%s\",\"count\":%llu,\"total_bytes\":%llu",
-		       source_esc,
-		       (unsigned long long)val->count,
-		       (unsigned long long)val->total_bytes);
-	} else {
-		as_output_printf(",\"filepath\":\"%s\",\"source_path\":\"%s\","
-		       "\"destination_path\":\"%s\",\"count\":%llu",
-		       destination_esc,
-		       source_esc,
-		       destination_esc,
-		       (unsigned long long)val->count);
+	as_output_printf(",\"filepath\":\"%s\",\"count\":%llu,\"total_bytes\":%llu",
+	       source_esc,
+	       (unsigned long long)val->count,
+	       (unsigned long long)val->total_bytes);
+	as_output_printf(",\"aggregated\":true,\"syscall_errno\":%u,\"outcome\":\"%s\","
+		"\"first_timestamp_ns\":%llu,\"last_timestamp_ns\":%llu",
+		key->syscall_errno, key->syscall_errno ? "error" : "success",
+		(unsigned long long)val->first_ts, (unsigned long long)val->last_ts);
+	bool complete = val->count && val->timed_count == val->count &&
+		val->last_ts > val->first_ts;
+	as_output_printf(",\"timing_complete\":%s,\"timed_count\":%llu",
+		complete ? "true" : "false", (unsigned long long)val->timed_count);
+	if (complete) {
+		unsigned long long elapsed = val->last_ts - val->first_ts;
+		as_output_printf(",\"duration_ns\":%llu,\"elapsed_time_with_gaps_ns\":%llu,"
+			"\"syscall_time_sum_ns\":%llu,\"max_syscall_duration_ns\":%llu",
+			elapsed, elapsed, (unsigned long long)val->syscall_time_sum_ns,
+			(unsigned long long)val->max_syscall_duration_ns);
 	}
 	print_aggregate_python_context(key);
 	as_output_printf("}\n");
@@ -321,16 +333,28 @@ static inline void flush_pid_from_agg_map(int map_fd, uint32_t target_pid)
 
 static inline void flush_correlated_file_agg_map(int map_fd)
 {
-	struct correlated_file_key key = {}, next_key;
-	struct agg_value val;
-
-	while (bpf_map_get_next_key(map_fd, &key, &next_key) == 0) {
-		if (bpf_map_lookup_elem(map_fd, &next_key, &val) == 0 && val.count > 0) {
-			print_correlated_file_json(&next_key, &val);
-			bpf_map_delete_elem(map_fd, &next_key);
-		}
-		key = next_key;
+	/* A batch atomically copies/removes each bucket under the HASH lock.
+	 * Buffer the maximum map capacity so even one full bucket fits. One pass
+	 * is bounded; new records racing with it remain for the next flush. */
+	__u32 count = CORRELATED_FILE_AGG_MAX_ENTRIES, cursor;
+	struct correlated_file_key *keys = calloc(count, sizeof(*keys));
+	struct correlated_file_value *values = calloc(count, sizeof(*values));
+	if (!keys || !values) {
+		as_output_diagnostic("Cannot allocate correlated aggregation flush buffers\n");
+		goto done;
 	}
+	int rc = bpf_map_lookup_and_delete_batch(map_fd, NULL, &cursor, keys, values, &count, NULL);
+	if (rc && errno != ENOENT) {
+		as_output_diagnostic("Cannot drain correlated aggregation: %s\n", strerror(errno));
+		goto done;
+	}
+	/* ENOENT can carry a final, non-empty batch. */
+	for (__u32 i = 0; i < count; i++)
+		if (values[i].count)
+			print_correlated_file_json(&keys[i], &values[i]);
+done:
+	free(keys);
+	free(values);
 	as_output_flush();
 }
 
@@ -338,24 +362,11 @@ static inline void flush_pid_from_correlated_file_agg_map(
 	int map_fd,
 	uint32_t target_pid)
 {
-	struct correlated_file_key key = {}, next_key;
-	struct agg_value val;
-	struct correlated_file_key to_delete[64];
-	int del_count = 0;
-
-	while (bpf_map_get_next_key(map_fd, &key, &next_key) == 0) {
-		if (next_key.pid == target_pid) {
-			if (bpf_map_lookup_elem(map_fd, &next_key, &val) == 0 && val.count > 0)
-				print_correlated_file_json(&next_key, &val);
-			if (del_count < 64)
-				to_delete[del_count++] = next_key;
-		}
-		key = next_key;
-	}
-
-	for (int i = 0; i < del_count; i++)
-		bpf_map_delete_elem(map_fd, &to_delete[i]);
-	as_output_flush();
+	/* Hash batch deletion cannot filter by PID. An exit drains the current
+	 * batch for all targets; each record retains its own key/context. This
+	 * may split another target's interval but neither mixes nor loses it. */
+	(void)target_pid;
+	flush_correlated_file_agg_map(map_fd);
 }
 
 /* Check and report overflow count, returns the total count across all CPUs */

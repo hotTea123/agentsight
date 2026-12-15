@@ -27,6 +27,7 @@ int main(int argc, char **argv)
     assert(!dlsym(library, "bpf_object__open"));
     assert(!dlsym(library, "as_core_target_changed"));
     assert(!dlsym(library, "as_inspect_elf"));
+    assert(AGENTSIGHT_ABI_VERSION == 4);
     assert(agentsight_abi_version() == AGENTSIGHT_ABI_VERSION);
     struct sigaction before, after;
     struct rlimit limit_before, limit_after;
@@ -42,13 +43,15 @@ int main(int argc, char **argv)
         int fd = agentsight_get_eventfd(h);
         assert(fd >= 0 && (fcntl(fd, F_GETFD) & FD_CLOEXEC));
         assert(fcntl(fd, F_GETFL) & O_NONBLOCK);
-        AgentsightConfig cfg = {0};
-        cfg.struct_size = sizeof(cfg);
-        cfg.abi_version = AGENTSIGHT_ABI_VERSION;
-        cfg.procfs_root = "/nonexistent-agentsight-test/proc";
-        cfg.discovery_interval_ms = 100;
-        assert(agentsight_set_config(h, &cfg) == 0);
+        char config_path[] = "/tmp/agentsight-api-config-XXXXXX";
+        int config_fd = mkstemp(config_path);
+        assert(config_fd >= 0);
+        const char config[] = "{\"events\":[\"AGENTSIGHT_SELECT_FILE_OPEN\"],\"procfs_root\":\"/nonexistent-agentsight-test/proc\",\"discovery_interval_ms\":100}\n";
+        assert(write(config_fd, config, sizeof(config) - 1) == (ssize_t)(sizeof(config) - 1));
+        assert(close(config_fd) == 0);
+        assert(agentsight_set_config(h, config_path) == 0);
         assert(agentsight_start(h) == 0);
+        assert(agentsight_set_config(h, config_path) == -EBUSY);
         AgentsightStats stats;
         for (int attempt = 0; attempt < 200; ++attempt) {
             assert(agentsight_get_stats(h, &stats, sizeof(stats)) == 0);
@@ -68,6 +71,7 @@ int main(int argc, char **argv)
         int status;
         assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
         assert(agentsight_free(h) == 0);
+        assert(unlink(config_path) == 0);
         assert(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
     }
     assert(sigaction(SIGINT, NULL, &after) == 0);

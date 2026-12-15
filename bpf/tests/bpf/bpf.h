@@ -3,6 +3,7 @@
 #define __LIBBPF_BPF_H
 
 #include <stdint.h>
+#include <errno.h>
 
 #ifndef BPF_ANY
 #define BPF_ANY 0
@@ -33,5 +34,20 @@ static inline int bpf_map_update_elem(int fd, const void *key,
 	(void)fd; (void)key; (void)value; (void)flags;
 	return -1;
 }
+
+struct bpf_map_batch_opts;
+#ifdef TEST_CORRELATED_BATCH
+int bpf_map_lookup_and_delete_batch(int fd, void *in, void *out, void *keys,
+	void *values, uint32_t *count, const struct bpf_map_batch_opts *opts);
+#else
+static inline int bpf_map_lookup_and_delete_batch(int fd, void *in, void *out,
+	void *keys, void *values, uint32_t *count, const struct bpf_map_batch_opts *opts)
+{
+	(void)fd; (void)in; (void)out; (void)keys; (void)values; (void)opts;
+	*count = 0;
+	errno = ENOENT;
+	return -1;
+}
+#endif
 
 #endif /* __LIBBPF_BPF_H */

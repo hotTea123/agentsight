@@ -84,6 +84,7 @@ static struct env {
 	bool trace_cow;
 	unsigned heartbeat_seconds;
 	bool trace_python_async_context;
+	uint64_t enhancement_event_mask;
 	char python_marker_library[PATH_MAX];
 	char python_asyncio_path[PATH_MAX];
 	char python_runtime_path[PATH_MAX];
@@ -118,7 +119,9 @@ static int g_overflow_fd = -1;
 static int g_exit_mem_fd = -1;
 static int g_file_open_dropped_fd = -1;
 static int g_file_open_prog_fd = -1;
+static int g_enhancement_dropped_fd = -1;
 static uint64_t g_file_open_drops_reported;
+static uint64_t g_enhancement_drops_reported;
 static long page_size_kb;
 
 #ifndef AGENTSIGHT_LIBRARY
@@ -435,6 +438,21 @@ static bool has_btf_func(const struct btf *btf, const char *name)
 	return btf && btf__find_by_name_kind(btf, name, BTF_KIND_FUNC) >= 0;
 }
 
+static bool can_trace_actual_files(uint64_t selected)
+{
+	struct btf *btf = btf__load_vmlinux_btf();
+	bool available = btf != NULL;
+	if (available && (selected & (AS_SELECT_READ | AS_SELECT_WRITE | AS_SELECT_TRUNCATE)))
+		available = has_btf_func(btf, "security_file_open") &&
+			has_btf_func(btf, "security_file_free") && has_btf_func(btf, "__fdget");
+	if (available && (selected & AS_SELECT_READ))
+		available = has_btf_func(btf, "vfs_read") && has_btf_func(btf, "vfs_readv");
+	if (available && (selected & AS_SELECT_WRITE))
+		available = has_btf_func(btf, "vfs_write") && has_btf_func(btf, "vfs_writev");
+	btf__free(btf);
+	return available;
+}
+
 static void report_file_open_drops(void)
 {
 	uint32_t zero = 0;
@@ -470,10 +488,44 @@ static void report_file_open_drops(void)
 	free(counts);
 }
 
+static void report_enhancement_drops(void)
+{
+	uint32_t zero = 0;
+	int ncpus = libbpf_num_possible_cpus();
+	if (g_enhancement_dropped_fd < 0 || ncpus <= 0)
+		return;
+	uint64_t *counts = calloc(ncpus, sizeof(*counts));
+	if (!counts)
+		return;
+	if (!bpf_map_lookup_elem(g_enhancement_dropped_fd, &zero, counts)) {
+		uint64_t total = 0;
+		for (int i = 0; i < ncpus; i++)
+			total += counts[i];
+		if (total > g_enhancement_drops_reported) {
+			as_output_printf("{\"timestamp\":0,\"event\":\"ENHANCEMENT_DROPPED\","
+			       "\"pid\":0,\"comm\":\"process\",\"count\":%llu}\n",
+				(unsigned long long)(total - g_enhancement_drops_reported));
+			as_output_flush();
+			g_enhancement_drops_reported = total;
+		}
+	}
+	free(counts);
+}
+
 #define SET_AUTOLOAD(name, enabled) bpf_program__set_autoload(skel->progs.name, enabled)
 
 static void configure_optional_programs(struct process_bpf *skel)
 {
+	bool enhanced = env.trace_python_async_context;
+	uint64_t selected = env.enhancement_event_mask;
+	bool enhanced_open = enhanced &&
+		(selected & (AS_SELECT_OPEN | AS_SELECT_WRITE | AS_SELECT_READ | AS_SELECT_TRUNCATE));
+	bool deletion = env.trace_fs && (!enhanced || (selected & (AS_SELECT_DELETE | AS_SELECT_RMDIR)));
+	bool renaming = env.trace_fs && (!enhanced || (selected & AS_SELECT_RENAME));
+	bool mkdirs = env.trace_fs && (!enhanced || (selected & AS_SELECT_MKDIR));
+	bool truncation = env.trace_fs && (!enhanced || (selected & AS_SELECT_TRUNCATE));
+	bool writing = env.trace_fs && (!enhanced || (selected & AS_SELECT_WRITE));
+	bool reading = enhanced && (selected & AS_SELECT_READ);
 #if defined(__aarch64__)
 	/* arm64 exposes the *at variants, but not these legacy tracepoints. */
 	SET_AUTOLOAD(trace_open, false);
@@ -482,37 +534,59 @@ static void configure_optional_programs(struct process_bpf *skel)
 	SET_AUTOLOAD(trace_rename, false);
 	SET_AUTOLOAD(trace_rename_exit, false);
 	SET_AUTOLOAD(trace_mkdir, false);
-	SET_AUTOLOAD(trace_dup2_enter, false);
-	SET_AUTOLOAD(trace_dup2_exit, false);
+	SET_AUTOLOAD(trace_unlink_exit, false);
+	SET_AUTOLOAD(trace_mkdir_exit, false);
+	SET_AUTOLOAD(trace_rmdir, false);
+	SET_AUTOLOAD(trace_rmdir_exit, false);
 #else
-	SET_AUTOLOAD(trace_open_exit, env.trace_fs);
-	SET_AUTOLOAD(trace_unlink, env.trace_fs);
-	SET_AUTOLOAD(trace_rename, env.trace_fs);
-	SET_AUTOLOAD(trace_rename_exit, env.trace_fs);
-	SET_AUTOLOAD(trace_mkdir, env.trace_fs);
-	SET_AUTOLOAD(trace_dup2_enter, env.trace_fs);
-	SET_AUTOLOAD(trace_dup2_exit, env.trace_fs);
+	SET_AUTOLOAD(trace_open_exit, enhanced_open);
+	SET_AUTOLOAD(trace_unlink, deletion);
+	SET_AUTOLOAD(trace_unlink_exit, enhanced && deletion);
+	SET_AUTOLOAD(trace_rename, renaming);
+	SET_AUTOLOAD(trace_rename_exit, renaming);
+	SET_AUTOLOAD(trace_mkdir, mkdirs);
+	SET_AUTOLOAD(trace_mkdir_exit, enhanced && mkdirs);
+	SET_AUTOLOAD(trace_rmdir, enhanced && (selected & AS_SELECT_RMDIR));
+	SET_AUTOLOAD(trace_rmdir_exit, enhanced && (selected & AS_SELECT_RMDIR));
 #endif
-	SET_AUTOLOAD(trace_openat_exit, env.trace_fs);
-	SET_AUTOLOAD(trace_close, env.trace_fs);
-	SET_AUTOLOAD(trace_dup_enter, env.trace_fs);
-	SET_AUTOLOAD(trace_dup_exit, env.trace_fs);
-	SET_AUTOLOAD(trace_dup3_enter, env.trace_fs);
-	SET_AUTOLOAD(trace_dup3_exit, env.trace_fs);
-	SET_AUTOLOAD(trace_unlinkat, env.trace_fs);
-	SET_AUTOLOAD(trace_renameat2, env.trace_fs);
-	SET_AUTOLOAD(trace_renameat, env.trace_fs);
-	SET_AUTOLOAD(trace_renameat_exit, env.trace_fs);
-	SET_AUTOLOAD(trace_renameat2_exit, env.trace_fs);
-	SET_AUTOLOAD(trace_mkdirat, env.trace_fs);
-	SET_AUTOLOAD(trace_ftruncate, env.trace_fs);
-	SET_AUTOLOAD(trace_chdir, env.trace_fs);
-	SET_AUTOLOAD(trace_write_enter, env.trace_fs);
-	SET_AUTOLOAD(trace_write_exit, env.trace_fs);
-	SET_AUTOLOAD(trace_pwrite64_enter, env.trace_fs);
-	SET_AUTOLOAD(trace_pwrite64_exit, env.trace_fs);
-	SET_AUTOLOAD(trace_writev_enter, env.trace_fs);
-	SET_AUTOLOAD(trace_writev_exit, env.trace_fs);
+	SET_AUTOLOAD(trace_openat_exit, enhanced_open);
+	SET_AUTOLOAD(trace_openat2_enter, enhanced_open);
+	SET_AUTOLOAD(trace_openat2_exit, enhanced_open);
+	SET_AUTOLOAD(trace_unlinkat, deletion);
+	SET_AUTOLOAD(trace_unlinkat_exit, enhanced && deletion);
+	SET_AUTOLOAD(trace_renameat2, renaming);
+	SET_AUTOLOAD(trace_renameat, renaming);
+	SET_AUTOLOAD(trace_renameat_exit, renaming);
+	SET_AUTOLOAD(trace_renameat2_exit, renaming);
+	SET_AUTOLOAD(trace_mkdirat, mkdirs);
+	SET_AUTOLOAD(trace_mkdirat_exit, enhanced && mkdirs);
+	SET_AUTOLOAD(trace_ftruncate, truncation);
+	SET_AUTOLOAD(trace_ftruncate_exit, enhanced && truncation);
+	SET_AUTOLOAD(trace_truncate, enhanced && truncation);
+	SET_AUTOLOAD(trace_truncate_exit, enhanced && truncation);
+	SET_AUTOLOAD(trace_chdir, env.trace_fs && !enhanced);
+	SET_AUTOLOAD(trace_write_enter, writing);
+	SET_AUTOLOAD(trace_write_exit, writing);
+	SET_AUTOLOAD(trace_pwrite64_enter, writing);
+	SET_AUTOLOAD(trace_pwrite64_exit, writing);
+	SET_AUTOLOAD(trace_writev_enter, writing);
+	SET_AUTOLOAD(trace_writev_exit, writing);
+	SET_AUTOLOAD(trace_read_enter, reading);
+	SET_AUTOLOAD(trace_read_exit, reading);
+	SET_AUTOLOAD(trace_pread64_enter, reading);
+	SET_AUTOLOAD(trace_pread64_exit, reading);
+	SET_AUTOLOAD(trace_readv_enter, reading);
+	SET_AUTOLOAD(trace_readv_exit, reading);
+	SET_AUTOLOAD(span_read_file, enhanced && reading);
+	SET_AUTOLOAD(span_readv_file, enhanced && reading);
+	SET_AUTOLOAD(span_write_file, enhanced && writing);
+	SET_AUTOLOAD(span_writev_file, enhanced && writing);
+	SET_AUTOLOAD(span_open_inst,
+		enhanced && (selected & (AS_SELECT_READ | AS_SELECT_WRITE | AS_SELECT_TRUNCATE)));
+	SET_AUTOLOAD(span_free_inst,
+		enhanced && (selected & (AS_SELECT_READ | AS_SELECT_WRITE | AS_SELECT_TRUNCATE)));
+	SET_AUTOLOAD(span_fdget,
+		enhanced && (selected & (AS_SELECT_READ | AS_SELECT_WRITE | AS_SELECT_TRUNCATE)));
 
 	SET_AUTOLOAD(trace_bind, env.trace_net);
 	SET_AUTOLOAD(trace_listen, false);
@@ -566,12 +640,14 @@ static void configure_process_skel(struct process_bpf *skel, bool resolved_opens
 				   uint64_t cgroup_filter_id)
 {
 	configure_optional_programs(skel);
+	bool open_needed = !env.trace_python_async_context ||
+		(env.enhancement_event_mask & (AS_SELECT_OPEN | AS_SELECT_READ | AS_SELECT_WRITE | AS_SELECT_TRUNCATE));
 	if (env.trace_python_async_context)
 		bpf_program__set_autoload(skel->progs.bash_readline, false);
 	bpf_program__set_autoload(skel->progs.trace_file_open_exit, resolved_opens);
-	bpf_program__set_autoload(skel->progs.trace_openat, !resolved_opens);
+	bpf_program__set_autoload(skel->progs.trace_openat, !resolved_opens && open_needed);
 #if !defined(__aarch64__)
-	bpf_program__set_autoload(skel->progs.trace_open, !resolved_opens);
+	bpf_program__set_autoload(skel->progs.trace_open, !resolved_opens && open_needed);
 #endif
 	skel->rodata->min_duration_ns = env.min_duration_ms * 1000000ULL;
 	skel->rodata->trace_fs_mutations = env.trace_fs;
@@ -587,6 +663,7 @@ static void configure_process_skel(struct process_bpf *skel, bool resolved_opens
 	skel->rodata->target_pidns_ino = env.pidns_ino;
 	skel->rodata->trace_python_async_context = env.trace_python_async_context;
 	skel->rodata->python_target_pid = env.pid > 0 ? env.pid : 0;
+	skel->rodata->enhancement_event_mask = env.enhancement_event_mask;
 }
 
 static int attach_python_async_uprobes(struct process_bpf *skel)
@@ -987,6 +1064,8 @@ static void flush_pid_file_opens(pid_t pid, uint64_t timestamp_ns)
 
 static void print_exec_event(const struct event *e)
 {
+	if (env.trace_python_async_context && !(env.enhancement_event_mask & AS_SELECT_EXEC))
+		return; /* Control records still maintain the process tracker. */
 	char comm_esc[TASK_COMM_LEN * 2 + 1];
 	char filename_esc[MAX_FILENAME_LEN * 2 + 1];
 	char command_esc[MAX_COMMAND_LEN * 2 + 1];
@@ -1176,6 +1255,10 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 			print_file_rename_json(e);
 			as_output_flush();
 			break;
+		case EVENT_TYPE_FILE_RESULT:
+			print_span_file_json(e);
+			as_output_flush();
+			break;
 
 		case EVENT_TYPE_FILE_OPERATION:
 			// Only handle FILE_OPEN events, skip FILE_CLOSE
@@ -1253,7 +1336,9 @@ static void core_reset_fds(void)
 		close(core_pidns_fd);
 	core_pidns_fd = -1;
 	g_file_open_dropped_fd = g_file_open_prog_fd = -1;
+	g_enhancement_dropped_fd = -1;
 	g_file_open_drops_reported = 0;
+	g_enhancement_drops_reported = 0;
 	g_agg_map_fd = g_correlated_file_agg_map_fd = g_tracked_pids_fd = -1;
 	g_tracked_cgroups_fd = g_overflow_fd = g_exit_mem_fd = -1;
 }
@@ -1278,6 +1363,11 @@ static int core_load(void)
 
 	/* Enhancement needs every open and syscall entry FD bookkeeping. */
 	bool resolved_opens = !env.trace_python_async_context && can_trace_resolved_opens();
+	if (env.trace_python_async_context && !can_trace_actual_files(env.enhancement_event_mask)) {
+		as_output_diagnostic("process: actual file/I/O hooks unavailable; refusing unsafe FD fallback\n");
+		err = -EOPNOTSUPP;
+		goto cleanup;
+	}
 	if (env.pidns_pid) {
 		char path[64];
 		struct stat st;
@@ -1340,6 +1430,8 @@ static int core_load(void)
 	g_exit_mem_fd = bpf_map__fd(skel->maps.exit_mem);
 	g_file_open_dropped_fd = (resolved_opens || env.trace_python_async_context) ?
 		bpf_map__fd(skel->maps.file_open_dropped) : -1;
+	g_enhancement_dropped_fd = env.trace_python_async_context ?
+		bpf_map__fd(skel->maps.enhancement_dropped) : -1;
 	g_file_open_prog_fd = resolved_opens ?
 		bpf_program__fd(skel->progs.trace_file_open_exit) : -1;
 
@@ -1432,6 +1524,7 @@ static int core_poll(int timeout_ms, int wake_fd)
 		return -errno;
 	uint64_t now = (uint64_t)ts.tv_sec;
 	report_file_open_drops();
+	report_enhancement_drops();
 	if (env.heartbeat_seconds && now - core_last_heartbeat >= env.heartbeat_seconds) {
 		print_probe_liveness("alive");
 		core_last_heartbeat = now;
@@ -1464,6 +1557,7 @@ static void core_close(void)
 	flush_correlated_file_agg_map(g_correlated_file_agg_map_fd);
 	check_overflow(g_overflow_fd);
 	report_file_open_drops();
+	report_enhancement_drops();
 	print_clock_sync_anchor("end");
 	ring_buffer__free(active_rb);
 	process_bpf__destroy(active_skel);
@@ -1480,7 +1574,7 @@ int as_core_open(const struct as_core_config *cfg, as_core_output_fn output, voi
 	if (!cfg || !output || active_skel)
 		return -EINVAL;
 	if (!cfg->marker_path || !cfg->asyncio_path || !cfg->python_path ||
-	    cfg->pid < 0 || (cfg->symbol_mask & ~15U) ||
+	    cfg->pid <= 0 || (cfg->symbol_mask & ~15U) ||
 	    (!(cfg->symbol_mask & 1) && !cfg->task_step_offset) ||
 	    (!(cfg->symbol_mask & 2) && !cfg->task_init_offset) ||
 	    (!(cfg->symbol_mask & 4) && !cfg->context_copy_offset) ||
@@ -1499,8 +1593,11 @@ int as_core_open(const struct as_core_config *cfg, as_core_output_fn output, voi
 	}
 	libbpf_set_print(libbpf_print_fn);
 	env.pid = cfg->pid;
-	env.filter_mode = cfg->pid > 0 ? FILTER_MODE_FILTER : FILTER_MODE_ALL;
-	env.trace_fs = true;
+	env.filter_mode = FILTER_MODE_FILTER;
+	if (!cfg->event_mask || (cfg->event_mask & ~AS_SELECT_ALL))
+		return -EINVAL;
+	env.enhancement_event_mask = cfg->event_mask;
+	env.trace_fs = (cfg->event_mask & ~AS_SELECT_EXEC) != 0;
 	env.trace_python_async_context = true;
 #define COPY_CORE_PATH(field, value) do { \
 	if (!(value) || (value)[0] != '/' || strlen(value) >= sizeof(env.field)) \
@@ -1510,18 +1607,9 @@ int as_core_open(const struct as_core_config *cfg, as_core_output_fn output, voi
 	COPY_CORE_PATH(python_marker_library, cfg->marker_path);
 	COPY_CORE_PATH(python_asyncio_path, cfg->asyncio_path);
 	COPY_CORE_PATH(python_runtime_path, cfg->python_path);
-	if (cfg->cgroup_path && cfg->cgroup_path[0]) {
-		COPY_CORE_PATH(cgroup_filter_path, cfg->cgroup_path);
-		env.cgroup_filter_enabled = true;
-		env.cgroup_filter_children = cfg->cgroup_children != 0;
-	}
 #undef COPY_CORE_PATH
-	if (env.pid <= 0 && !env.cgroup_filter_enabled)
-		return -EINVAL;
-	if (env.pid > 0) {
-		env.seed_pids[0] = (struct seed_pid){ .pid = env.pid };
-		env.seed_count = 1;
-	}
+	env.seed_pids[0] = (struct seed_pid){ .pid = env.pid };
+	env.seed_count = 1;
 	env.python_task_step_offset = cfg->task_step_offset;
 	env.python_task_init_offset = cfg->task_init_offset;
 	env.python_context_copy_offset = cfg->context_copy_offset;

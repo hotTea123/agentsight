@@ -5,6 +5,7 @@
 /build
 output
 target/
+/agentsight-ffi/lib/
 /agentsight-capture/Cargo.lock
 /agentsight-protocol/Cargo.lock
 /compat/agentsight-capture/Cargo.lock

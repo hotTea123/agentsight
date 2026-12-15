@@ -41,21 +41,19 @@ static void drain(AgentsightHandle *h)
 
 int main(int argc, char **argv)
 {
-    assert(argc <= 2);
+    assert(argc == 2);
+    assert(AGENTSIGHT_ABI_VERSION == 4);
+    assert(agentsight_abi_version() == AGENTSIGHT_ABI_VERSION);
     AgentsightHandle *h = NULL;
     check(h, agentsight_init(&h));
-    AgentsightConfig cfg = {0};
-    cfg.struct_size = sizeof(cfg); cfg.abi_version = AGENTSIGHT_ABI_VERSION;
-    cfg.discovery_interval_ms = 100;
-    if (argc == 2) cfg.procfs_root = argv[1];
-    check(h, agentsight_set_config(h, &cfg));
+    check(h, agentsight_set_config(h, argv[1]));
     check(h, agentsight_start(h));
     AgentsightHandle *second = NULL;
     check(second, agentsight_init(&second));
-    check(second, agentsight_set_config(second, &cfg));
+    check(second, agentsight_set_config(second, argv[1]));
     assert(agentsight_start(second) == -EBUSY);
     assert(agentsight_free(second) == 0);
-    assert(agentsight_set_config(h, &cfg) < 0);
+    assert(agentsight_set_config(h, argv[1]) == -EBUSY);
     assert(agentsight_start(h) == 0);
     puts("STARTED"); fflush(stdout);
     struct pollfd fds[2] = {{ .fd = agentsight_get_eventfd(h), .events = POLLIN }, { .fd = STDIN_FILENO, .events = POLLIN }};

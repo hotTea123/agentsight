@@ -13,6 +13,25 @@
 #define SPAN_ID_SIZE 8
 #define MAX_TOOL_BINDING_DEPTH 8
 
+/* Private mirror of public AGENTSIGHT_SELECT_*; tested across the C/Rust ABI. */
+#define AS_SELECT_OPEN (1ULL << 0)
+#define AS_SELECT_WRITE (1ULL << 1)
+#define AS_SELECT_RENAME (1ULL << 2)
+#define AS_SELECT_EXEC (1ULL << 3)
+#define AS_SELECT_DELETE (1ULL << 4)
+#define AS_SELECT_MKDIR (1ULL << 5)
+#define AS_SELECT_RMDIR (1ULL << 6)
+#define AS_SELECT_TRUNCATE (1ULL << 7)
+#define AS_SELECT_READ (1ULL << 8)
+#define AS_SELECT_DEFAULT 255ULL
+#define AS_SELECT_ALL 511ULL
+
+enum span_file_kind {
+	AS_FILE_OPEN = 1, AS_FILE_WRITE = 2, AS_FILE_RENAME = 3,
+	AS_PROCESS_EXEC = 4, AS_FILE_DELETE = 5, AS_DIR_CREATE = 6,
+	AS_DIR_DELETE = 7, AS_FILE_TRUNCATE = 8, AS_FILE_READ = 9,
+};
+
 enum async_correlation_source {
 	ASYNC_CORRELATION_NONE = 0,
 	ASYNC_CORRELATION_TASK = 1,
@@ -36,7 +55,10 @@ struct tool_span_context {
 
 struct tool_span_stack {
 	struct tool_span_context contexts[MAX_TOOL_BINDING_DEPTH];
+	unsigned char overflow_span_ids[MAX_TOOL_BINDING_DEPTH][SPAN_ID_SIZE];
 	unsigned int depth;
+	unsigned int overflow_depth;
+	unsigned int invalid;
 	unsigned int reserved;
 };
 
@@ -51,6 +73,7 @@ enum event_type {
 	EVENT_TYPE_BASH_READLINE = 1,
 	EVENT_TYPE_FILE_OPERATION = 2,
 	EVENT_TYPE_FILE_RENAME_RESULT = 3,
+	EVENT_TYPE_FILE_RESULT = 4,
 };
 
 struct event {
@@ -68,6 +91,21 @@ struct event {
 	struct tool_span_context tool_context;
 	unsigned char correlation_source;
 	union {
+		struct {
+			char filepath[MAX_FILENAME_LEN];
+			long long result;
+			long long length;
+			unsigned long long flags;
+			int dirfd;
+			int fd;
+			unsigned int kind;
+			unsigned int variant;
+			unsigned long long file_instance_id;
+			unsigned long long file_dev;
+			unsigned long long file_ino;
+			unsigned int file_generation;
+			unsigned int file_identity_valid;
+		} file_result;
 		char filename[MAX_FILENAME_LEN];     /* for process events */
 		char command[MAX_COMMAND_LEN];       /* for bash readline events */
 		struct {                             /* for file operation events */

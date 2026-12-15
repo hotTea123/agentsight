@@ -133,6 +133,11 @@ def run(args, mode, host_first=False):
     work.mkdir()
     (work / "config").mkdir()
     (work / "input.txt").write_text("real span-enhancement FFI acceptance\n")
+    capture_config = work / "capture-config.json"
+    save(capture_config, {"events": ["AGENTSIGHT_SELECT_FILE_OPEN", "AGENTSIGHT_SELECT_FILE_WRITE",
+        "AGENTSIGHT_SELECT_FILE_RENAME", "AGENTSIGHT_SELECT_PROCESS_EXEC", "AGENTSIGHT_SELECT_FILE_DELETE",
+        "AGENTSIGHT_SELECT_DIR_CREATE", "AGENTSIGHT_SELECT_DIR_DELETE", "AGENTSIGHT_SELECT_FILE_TRUNCATE"],
+        "discovery_interval_ms": 100})
     save(work / "config/config.yaml", {
         "agent_observability": {"enabled": True, "service_name": "agentsight-ffi-acceptance", "agentsight_tool_enhancement_enabled": mode != "off", "agentsight_marker_library": str(args.marker)},
         "react": {"evolution": {"skill_evolution": False}},
@@ -147,7 +152,7 @@ def run(args, mode, host_first=False):
     try:
         with (work / "python.log").open("w") as pylog, (work / "capture.jsonl").open("w") as capture, (work / "capture.stderr").open("w") as errlog:
             if host_first:
-                host = subprocess.Popen([str(args.capture)], stdin=subprocess.PIPE, stdout=capture, stderr=errlog)
+                host = subprocess.Popen([str(args.capture), str(capture_config)], stdin=subprocess.PIPE, stdout=capture, stderr=errlog)
                 wait_until(lambda: "STARTED" in (work / "capture.jsonl").read_text(), [host])
                 time.sleep(0.3)
                 assert "READY" not in (work / "capture.jsonl").read_text()
@@ -156,7 +161,7 @@ def run(args, mode, host_first=False):
             if mode != "off":
                 wait_until(lambda: str(args.marker) in Path(f"/proc/{app.pid}/maps").read_text(), [app])
             if host is None:
-                host = subprocess.Popen([str(args.capture)], stdin=subprocess.PIPE, stdout=capture, stderr=errlog)
+                host = subprocess.Popen([str(args.capture), str(capture_config)], stdin=subprocess.PIPE, stdout=capture, stderr=errlog)
             for round_id in range(2):
                 readiness = "READY" if mode == "on" else "STARTED"
                 wait_until(lambda: (work / "capture.jsonl").read_text().count(readiness) >= round_id + 1, [app, host])

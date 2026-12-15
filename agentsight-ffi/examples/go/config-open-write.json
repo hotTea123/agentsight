@@ -1,0 +1,6 @@
+{
+  "events": [
+    "AGENTSIGHT_SELECT_FILE_OPEN",
+    "AGENTSIGHT_SELECT_FILE_WRITE"
+  ]
+}

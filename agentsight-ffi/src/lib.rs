@@ -3,7 +3,7 @@
 
 use std::{
     collections::VecDeque,
-    ffi::{CStr, CString, c_char, c_void},
+    ffi::{CString, c_char, c_void},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     panic::{AssertUnwindSafe, catch_unwind},
     ptr,
@@ -15,14 +15,34 @@ use std::{
     thread::{self, JoinHandle},
 };
 
+mod config;
 mod discovery;
 mod supervisor;
 
-pub const AGENTSIGHT_ABI_VERSION: u32 = 2;
+use config::{Config, config_from_path};
+
+pub const AGENTSIGHT_ABI_VERSION: u32 = 4;
 pub const AGENTSIGHT_EVENT_FILE_OPEN: u32 = 1;
 pub const AGENTSIGHT_EVENT_FILE_WRITE: u32 = 2;
 pub const AGENTSIGHT_EVENT_FILE_RENAME: u32 = 3;
 pub const AGENTSIGHT_EVENT_PROCESS_EXEC: u32 = 4;
+pub const AGENTSIGHT_EVENT_FILE_DELETE: u32 = 5;
+pub const AGENTSIGHT_EVENT_DIR_CREATE: u32 = 6;
+pub const AGENTSIGHT_EVENT_DIR_DELETE: u32 = 7;
+pub const AGENTSIGHT_EVENT_FILE_TRUNCATE: u32 = 8;
+pub const AGENTSIGHT_EVENT_FILE_READ: u32 = 9;
+/// Selection bits, NOT event type numbers. Combine with bitwise OR.
+pub const AGENTSIGHT_SELECT_FILE_OPEN: u64 = 1;
+pub const AGENTSIGHT_SELECT_FILE_WRITE: u64 = 2;
+pub const AGENTSIGHT_SELECT_FILE_RENAME: u64 = 4;
+pub const AGENTSIGHT_SELECT_PROCESS_EXEC: u64 = 8;
+pub const AGENTSIGHT_SELECT_FILE_DELETE: u64 = 16;
+pub const AGENTSIGHT_SELECT_DIR_CREATE: u64 = 32;
+pub const AGENTSIGHT_SELECT_DIR_DELETE: u64 = 64;
+pub const AGENTSIGHT_SELECT_FILE_TRUNCATE: u64 = 128;
+pub const AGENTSIGHT_SELECT_FILE_READ: u64 = 256;
+pub const AGENTSIGHT_SELECT_DEFAULT: u64 = 255;
+pub const AGENTSIGHT_SELECT_ALL: u64 = 511;
 pub const AGENTSIGHT_STATE_INITIALIZED: u32 = 0;
 pub const AGENTSIGHT_STATE_CONFIGURED: u32 = 1;
 pub const AGENTSIGHT_STATE_RUNNING: u32 = 2;
@@ -42,23 +62,6 @@ pub const AGENTSIGHT_STATS_AGG_OVERFLOW: u32 = 2;
 /// Failed ring reservations in enhancement open/rename/exec/exit probes.
 pub const AGENTSIGHT_STATS_KERNEL_RING: u32 = 4;
 
-/// Zero-initialize, then set struct_size, abi_version and required fields.
-/// Strings are borrowed for set_config only; the library copies them.
-#[repr(C)]
-pub struct AgentsightConfig {
-    pub struct_size: u32,
-    pub abi_version: u32,
-    /// Zero selects 1024 events. Maximum 65536.
-    pub queue_capacity: u32,
-    /// Zero selects 1000 ms. Supported range: 100..60000 ms.
-    pub discovery_interval_ms: u32,
-    /// Zero selects 16 MiB. Bounds queued payload + event metadata, not all RSS.
-    pub max_queue_bytes: u64,
-    /// NULL/empty selects /proc. Requires the host PID namespace, not merely a
-    /// host procfs bind mount. No implicit command-name or time-window matching.
-    pub procfs_root: *const c_char,
-}
-
 /// Immutable owned event. Release exactly once with agentsight_free_event.
 /// IDs are bytes in network order, NOT strings. JSON retains operation details.
 #[repr(C)]
@@ -69,11 +72,14 @@ pub struct AgentsightEvent {
     pub trace_flags: u32,
     pub pid: u32,
     pub tid: u32,
-    /// Kernel CLOCK_MONOTONIC timestamp; not a Unix timestamp.
+    /// Kernel CLOCK_MONOTONIC timestamp; not Unix time. For schema 3 read/write
+    /// aggregates this is the earliest syscall entry in this record.
     pub timestamp_ns: u64,
     /// Estimated Unix nanoseconds using a paired monotonic/realtime anchor.
     pub wall_time_ns: u64,
-    /// Zero means unavailable, not a measured zero-duration operation.
+    /// Schema 3 read/write: latest return minus earliest entry, INCLUDING gaps.
+    /// Payload syscall_time_sum_ns is the separate sum EXCLUDING between-call gaps.
+    /// Other timed file results: entry-to-return latency. Zero means unavailable.
     pub duration_ns: u64,
     pub trace_id: [u8; 16],
     /// The original tool span ID. A host creates a NEW evidence child span ID.
@@ -125,17 +131,16 @@ pub struct AgentsightStats {
 #[repr(C)]
 struct CoreConfig {
     pid: i32,
-    cgroup_children: u32,
     marker_path: *const c_char,
     asyncio_path: *const c_char,
     python_path: *const c_char,
-    cgroup_path: *const c_char,
     task_step_offset: u64,
     task_init_offset: u64,
     context_copy_offset: u64,
     context_run_offset: u64,
     symbol_mask: u32,
     procfs_root: *const c_char,
+    event_mask: u64,
 }
 unsafe extern "C" {
     fn as_core_open(
@@ -146,14 +151,6 @@ unsafe extern "C" {
     fn as_core_poll(timeout_ms: i32, wake_fd: i32) -> i32;
     fn as_core_close();
     fn as_core_target_changed() -> i32;
-}
-
-#[derive(Clone)]
-struct Config {
-    capacity: usize,
-    bytes: usize,
-    procfs_root: CString,
-    interval_ms: u32,
 }
 
 #[repr(C)]
@@ -170,6 +167,7 @@ struct Data {
     bytes: usize,
     capacity: usize,
     byte_limit: usize,
+    event_mask: u64,
     stats: AgentsightStats,
     error: String,
     clock: Option<(u64, u64)>,
@@ -274,79 +272,6 @@ unsafe fn with_handle(
     }
 }
 
-unsafe fn copy_path(
-    p: *const c_char,
-    required: bool,
-    limit: usize,
-) -> Result<CString, (i32, String)> {
-    if p.is_null() {
-        return if required {
-            Err(error(libc::EINVAL, "required path is NULL"))
-        } else {
-            Ok(CString::default())
-        };
-    }
-    let value = unsafe { CStr::from_ptr(p) };
-    if !required && value.is_empty() {
-        return Ok(CString::default());
-    }
-    if value.to_bytes().first() != Some(&b'/') || value.to_bytes().len() >= limit {
-        return Err(error(
-            libc::EINVAL,
-            "paths must be absolute and fit the documented limits",
-        ));
-    }
-    Ok(value.to_owned())
-}
-
-unsafe fn config_from_abi(c: *const AgentsightConfig) -> Result<Config, (i32, String)> {
-    if c.is_null() {
-        return Err(error(libc::EINVAL, "config is NULL"));
-    }
-    // Read size before accessing the remaining fields.
-    if unsafe { ptr::addr_of!((*c).struct_size).read() } != size_of::<AgentsightConfig>() as u32 {
-        return Err(error(libc::EINVAL, "config struct_size mismatch"));
-    }
-    let c = unsafe { &*c };
-    if c.abi_version != AGENTSIGHT_ABI_VERSION {
-        return Err(error(libc::EINVAL, "invalid ABI version"));
-    }
-    let mut procfs_root = unsafe { copy_path(c.procfs_root, false, 4096)? };
-    if procfs_root.is_empty() {
-        procfs_root = CString::new("/proc").unwrap();
-    }
-    let interval_ms = if c.discovery_interval_ms == 0 {
-        1000
-    } else {
-        c.discovery_interval_ms
-    };
-    if !(100..=60000).contains(&interval_ms) {
-        return Err(error(
-            libc::EINVAL,
-            "discovery interval outside 100..60000 ms",
-        ));
-    }
-    let capacity = if c.queue_capacity == 0 {
-        1024
-    } else {
-        c.queue_capacity as usize
-    };
-    let bytes = if c.max_queue_bytes == 0 {
-        16 * 1024 * 1024
-    } else {
-        c.max_queue_bytes
-    };
-    if capacity > 65536 || !(1024..=1024 * 1024 * 1024).contains(&bytes) {
-        return Err(error(libc::EINVAL, "queue limit outside supported range"));
-    }
-    Ok(Config {
-        capacity,
-        bytes: bytes as usize,
-        procfs_root,
-        interval_ms,
-    })
-}
-
 fn hex_id<const N: usize>(s: Option<&str>) -> Option<[u8; N]> {
     let s = s?;
     if s.len() != N * 2 {
@@ -406,16 +331,30 @@ fn receive(shared: &Shared, kind: i32, bytes: &[u8]) {
         d.stats.kernel_ring_dropped += v["count"].as_u64().unwrap_or(0);
         return;
     }
+    if name == "ENHANCEMENT_DROPPED" {
+        d.stats.output_dropped_records += v["count"].as_u64().unwrap_or(0);
+        return;
+    }
     let event_type = match name {
         "FILE_OPEN" => AGENTSIGHT_EVENT_FILE_OPEN,
         "FILE_WRITE" => AGENTSIGHT_EVENT_FILE_WRITE,
         "FILE_RENAME" => AGENTSIGHT_EVENT_FILE_RENAME,
         "EXEC" => AGENTSIGHT_EVENT_PROCESS_EXEC,
+        "FILE_DELETE" => AGENTSIGHT_EVENT_FILE_DELETE,
+        "DIR_CREATE" => AGENTSIGHT_EVENT_DIR_CREATE,
+        "DIR_DELETE" => AGENTSIGHT_EVENT_DIR_DELETE,
+        "FILE_TRUNCATE" => AGENTSIGHT_EVENT_FILE_TRUNCATE,
+        "FILE_READ" => AGENTSIGHT_EVENT_FILE_READ,
         _ => {
             d.stats.filtered_records += 1;
             return;
         }
     };
+    // Defense in depth; the same selection also controls BPF autoload/emission.
+    if d.event_mask & (1u64 << (event_type - 1)) == 0 {
+        d.stats.filtered_records += 1;
+        return;
+    }
     let flags = v["agentsight_trace_flags"].as_u64().unwrap_or(0);
     let ids = (
         hex_id::<16>(v["agentsight_trace_id"].as_str()),
@@ -461,7 +400,7 @@ fn receive(shared: &Shared, kind: i32, bytes: &[u8]) {
     let event = Box::new(OwnedEvent {
         public: AgentsightEvent {
             struct_size: size_of::<AgentsightEvent>() as u32,
-            schema_version: 1,
+            schema_version: 3,
             event_type,
             trace_flags: flags as u32,
             pid: v["pid"].as_u64().unwrap_or(0) as u32,
@@ -571,6 +510,7 @@ pub unsafe extern "C" fn agentsight_init(out: *mut *mut AgentsightHandle) -> i32
                     bytes: 0,
                     capacity: 1024,
                     byte_limit: 16 * 1024 * 1024,
+                    event_mask: AGENTSIGHT_SELECT_DEFAULT,
                     stats: AgentsightStats::default(),
                     error: String::new(),
                     clock: None,
@@ -587,11 +527,12 @@ pub unsafe extern "C" fn agentsight_init(out: *mut *mut AgentsightHandle) -> i32
     .unwrap_or(-libc::EFAULT)
 }
 
-/// Copies configuration. Allowed only with no worker and an empty event queue.
+/// Loads and copies an absolute JSON configuration file. No hot reload.
+/// Allowed only with no worker and an empty event queue.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn agentsight_set_config(
     h: *mut AgentsightHandle,
-    config: *const AgentsightConfig,
+    config_path: *const c_char,
 ) -> i32 {
     unsafe {
         with_handle(h, |h| {
@@ -599,7 +540,7 @@ pub unsafe extern "C" fn agentsight_set_config(
             if life.worker.is_some() {
                 return Err(error(libc::EBUSY, "stop before changing configuration"));
             }
-            let cfg = config_from_abi(config)?;
+            let cfg = config_from_path(config_path)?;
             let mut d = lock(&h.shared.data);
             if !d.queue.is_empty() {
                 return Err(error(
@@ -609,6 +550,7 @@ pub unsafe extern "C" fn agentsight_set_config(
             }
             d.capacity = cfg.capacity;
             d.byte_limit = cfg.bytes;
+            d.event_mask = cfg.event_mask;
             life.config = Some(cfg);
             h.shared
                 .state

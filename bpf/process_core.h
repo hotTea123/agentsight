@@ -8,17 +8,16 @@
  * Calls are serialized on one worker thread. Only one active core per process. */
 struct as_core_config {
 	int32_t pid;
-	uint32_t cgroup_children;
 	const char *marker_path;
 	const char *asyncio_path;
 	const char *python_path;
-	const char *cgroup_path;
 	uint64_t task_step_offset;
 	uint64_t task_init_offset;
 	uint64_t context_copy_offset;
 	uint64_t context_run_offset;
 	uint32_t symbol_mask;
 	const char *procfs_root;
+	uint64_t event_mask;
 };
 typedef void (*as_core_output_fn)(void *, int, const char *, size_t);
 int as_core_open(const struct as_core_config *, as_core_output_fn, void *);

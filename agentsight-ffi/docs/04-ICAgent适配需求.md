@@ -14,6 +14,8 @@ ICAgent加载libagentsight，消费已关联的系统证据，生成原始工具
 ├── agentsight.file.open
 ├── agentsight.file.write
 ├── agentsight.file.rename
+├── agentsight.file.delete / truncate / read（read需显式开启）
+├── agentsight.dir.create / delete
 └── agentsight.process.exec
 ```
 
@@ -48,12 +50,16 @@ ICAgent加载libagentsight，消费已关联的系统证据，生成原始工具
 
 ### R02：配置与单实例管理
 
-- 下发procfs_root、discovery_interval_ms、queue_capacity、max_queue_bytes。
+- 调用前确认库和头文件均为ABI v4，识别schema v3；不得沿用旧AgentsightConfig指针调用。
+- 只向`agentsight_set_config`传JSON文件绝对路径，不填struct_size/abi_version/event_mask。
+- JSON events必填非空，精确列出所需9类名称；重复名称去重，空列表/未知字段/重复key/显式null拒绝。
+- 按需下发procfs_root、discovery_interval_ms、queue_capacity、max_queue_bytes；缺省及数值0/空procfs沿用文档默认和范围。
 - 按公开范围校验配置，禁止误把队列字节预算解释为整个ICAgent内存限额。
 - 节点内管理一个活跃采集实例，避免多条插件配置重复启动。
 - 不要求等待Jiuwen就绪才启动ICAgent或调用start。
-- 配置更新采用stop、排空、set_config、start；当前库无热更新/suspend协议。
+- 配置更新采用stop、排空、set_config、start；当前库无热更新/suspend协议，文件改删不影响已加载配置。
 - 停止、关闭、异常退出及升级必须有明确资源清理和未处理数据丢弃策略。
+- 既有stop曾偶发超过10秒测试期限；本任务未修复，宿主停机/升级预算需单独验证，不假设硬时限。
 
 验收：两种启动顺序正常；配置切换不泄漏handle/fd；剩余数据处理可计数，不能静默遗留。
 
@@ -73,7 +79,7 @@ ICAgent加载libagentsight，消费已关联的系统证据，生成原始工具
 
 - 新span使用事件trace_id和parent_span_id；另生成非零的新span ID。
 - 不使用PID、时间、路径、名称或当前目标快照猜测父span；无合法关联时丢弃并计数。
-- 按四类事件生成结构化span属性，而不是仅上传一条无结构JSON日志。
+- 按九类事件生成结构化span属性，而不是仅上传一条无结构JSON日志。
 - 保存实际已知的路径/命令、操作结果、写入次数和字节数、关联来源等信息。
 - 明确瞬时证据、聚合证据与有实测耗时的操作差别；不得编造耗时、成功状态或文件内容。
 - 原工具结束后仍可发送子span，不重新打开/结束/上报原工具span。
@@ -86,14 +92,29 @@ ICAgent加载libagentsight，消费已关联的系统证据，生成原始工具
 
 | 事件 | 最低保留信息 | 禁止误述 |
 |---|---|---|
-| FILE_OPEN | 路径、flags、打开尝试语义 | 不能标记为已读取文件内容或必然打开成功 |
-| FILE_WRITE | 路径、count、total_bytes、聚合标识 | 不能伪造逐次耗时、失败写入或持久化成功 |
+| FILE_OPEN | 路径、dirfd、flags、返回值/errno、耗时 | 打开成功不等于已读取内容 |
+| FILE_WRITE / FILE_READ | 路径、count、total_bytes、errno/outcome、覆盖时长、累计调用耗时、最大单次耗时、计时完整性 | 两种时长均展示；不能伪造逐次span、内容或持久化成功；0字节不等于未调用 |
 | FILE_RENAME | 源/目标、syscall_return、可用errno、实测耗时 | 单个操作失败不自动修改工具总体状态 |
 | PROCESS_EXEC | 可用程序/命令及进程信息 | 不能当作命令已结束或成功退出 |
+| FILE_DELETE | 路径、dirfd、返回值/errno、耗时 | unlink成功不等于磁盘数据已擦除 |
+| DIR_CREATE / DIR_DELETE | 路径、dirfd、返回值/errno、耗时 | 失败操作不能标为已完成 |
+| FILE_TRUNCATE | 路径/可用FD、requested_length、实际syscall及结果、耗时 | O_TRUNC可能与open为同一调用，不重复计为两次syscall |
 
 必须形成可测试的字段映射表，包括属性键、字段类型、可选字段缺失、长度限制、未知
 schema/type处理策略。schema变化不可静默按旧语义解释；额外可选JSON字段可容忍。
-open是否只保留只读模式、span kind、未知耗时的时间表达需共同冻结；本表不擅自替代产品决定。
+本版保留各种open访问模式；不沿用旧转换器“只读open”过滤。未知耗时不得伪造1ns测量；
+schema 3读写聚合的开始为首次调用入口、结束为末次返回。具体要求：
+
+- 时间条使用`wall_time_ns`至`wall_time_ns + duration_ns`，检查加法溢出。
+- JSON `elapsed_time_with_gaps_ns`映射为`agentsight.elapsed_time_with_gaps_ns`：含调用间隔的总时长。
+- JSON `syscall_time_sum_ns`映射为`agentsight.syscall_time_sum_ns`：累计系统调用耗时，不含调用之间的间隔。
+- 两项必须同时保留为整数属性；累计耗时不能充当时间条长度，不标为CPU时间。
+- 同时保留max_syscall_duration_ns、count、timed_count和timing_complete，均加`agentsight.`前缀。
+- 按每批聚合展示；不要假设同一工具/文件只会收到一条，不能把不同批次当重复数据丢弃。
+- schema 2到3不是C结构变化，但时间语义变化；旧消费者不得静默解释新版事件。
+- exec仍是瞬时证据，无真实耗时；不要宣称读写计时补齐后所有事件都有耗时。
+
+相对路径保留dirfd，不编造成绝对路径。
 
 ### R06：业务身份、资源与租户路由
 
@@ -157,7 +178,7 @@ open是否只保留只读模式、span kind、未知耗时的时间表达需共�
 | A01 | 库/依赖缺失或ABI不匹配 | 增强不可用有原因，ICAgent其他能力正常 |
 | A02 | ICAgent先启动，Jiuwen后启动/延迟加载marker | 从等待到READY，后续工具证据可查询 |
 | A03 | Jiuwen先启动 | 发现并挂载，不要求重启整个ICAgent；挂载前行为不补采 |
-| A04 | 四类证据上报 | 字段语义正确、同trace、父tool正确、新span ID |
+| A04 | 九类证据及默认/单类/组合选择 | 字段语义正确、同trace、父tool正确、新span ID；未选事件不输出 |
 | A05 | 并行、子Task、to_thread、短子进程 | 支持范围内不串关联；不将未知模型当作支持 |
 | A06 | 工具异常/工具外行为 | 绑定清理，工具外证据不误挂 |
 | A07 | Jiuwen退出/重启、同PID exec | 卸载重挂，排队旧证据身份不被覆盖 |
@@ -174,7 +195,7 @@ open是否只保留只读模式、span kind、未知耗时的时间表达需共�
 ## 6. 联调前需要冻结的规则
 
 1. 增强span名称、属性键、span kind、未知耗时及错误的表达。
-2. open保留范围、聚合write粒度、敏感字段脱敏策略。
+2. read/write聚合展示、敏感字段脱敏策略；O_TRUNC双语义的界面和统计口径。
 3. service.name/租户/容器身份来源及缺失处理。
 4. 宿主队列限额、重试上限、停机排空时限和最终丢弃规则。
 5. 部署支持矩阵、性能/稳定性验收阈值和证据保留方式。

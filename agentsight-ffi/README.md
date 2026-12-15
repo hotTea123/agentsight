@@ -27,8 +27,11 @@ ICAgent 等宿主完成。本分支不再保留独立 collector 的增强参数�
 上游原有的独立采集、分析和 OTLP 功能保留，但不作为本动态库增强链路的一部分。
 
 `bpf/process.c`、关联字段 JSON 序列化和进程内输出适配器仍由动态库使用，
-不能作为独立模式代码一并删除。公共库 ABI v2 和业务 marker ABI v1 不变。
-[历史验证报告](TEST_REPORT.md) 仅记录其标注日期的验证结果。
+不能作为独立模式代码一并删除。本版公共库 ABI v4、事件 schema v3，业务 marker ABI v1不变。
+read/write保留聚合：时间条使用首次入口至末次返回的覆盖时长；属性分别输出
+`agentsight.elapsed_time_with_gaps_ns`（含调用间隔）与`agentsight.syscall_time_sum_ns`
+（逐次调用耗时之和，不含调用间隔）。ICAgent需同步适配schema 3，不是仅替换库。
+当前验证范围以随包实施、独立复验与评审报告为准；历史结果不代表 ABI v4 本轮实测，真实 ICAgent 联调尚未完成。
 
 ## 交付与构建
 
@@ -40,7 +43,18 @@ ICAgent 等宿主完成。本分支不再保留独立 collector 的增强参数�
 当前产物为 Linux ARM64；amd64 要在对应架构的构建环境重新构建和验证，不能复用
 ARM64 二进制。头文件不能保证任意 libc、内核或 CPython 构建兼容。
 
-项目构建（仅源码维护者；不是二进制接入步骤）：
+源码维护者在仓库根目录运行以下命令即可构建两个动态库和配套头文件。
+
+```sh
+make build-ffi
+```
+
+两个库均编译成功后，命令将 `libagentsight.so` 和 `libagentsight_tool_marker.so`
+复制到 `agentsight-ffi/lib/`，头文件位于 `agentsight-ffi/include/agentsight.h`。
+编译失败时，`lib/` 中的旧库会保留。请确认命令成功后再使用本次产物。
+
+也可以分别构建和测试。单独构建时，marker 位于 `bpf/`，采集库默认位于
+`agentsight-ffi/target/release/`，这些命令不会更新 `agentsight-ffi/lib/`。
 
 ```sh
 make -C bpf libagentsight_tool_marker.so
@@ -57,7 +71,7 @@ Cargo.lock 中的依赖。`build.rs` 调用 `make ffi-core`，使用独立 PIC l
 
 1. `agentsight_abi_version()` 与 `AGENTSIGHT_ABI_VERSION` 比较。
 2. `agentsight_init(&handle)`：仅创建句柄，不采集。
-3. `agentsight_set_config(handle, &config)`：检查并深拷贝配置。
+3. `agentsight_set_config(handle, config_path)`：同步读取、严格校验并复制JSON配置；路径必须非空且绝对。
 4. `agentsight_start(handle)`：启动发现线程；Jiuwen 尚未运行也可成功返回。
    再通过 `agentsight_get_stats()` 确认 `target_state == AGENTSIGHT_TARGET_READY`。
 5. `agentsight_get_eventfd(handle)`：获取借用 FD，加入宿主 poll/epoll。
@@ -81,7 +95,7 @@ free 会先 stop 并丢弃尚未取出的队列数据；已取出的事件独立
 
 - init/start/stop/config 由库同步；推荐宿主串行管理生命周期，单消费者读取事件。
 - free 不得与任何使用同一 handle 的调用并发；free_event 不得与使用该事件并发。
-- 入口检查 NULL/长度/ABI，但不能验证任意伪造指针、悬空指针或 double-free。
+- 入口检查NULL/长度/路径/配置，但不能验证任意伪造指针、悬空指针或double-free；旧struct指针不是ABI v4受支持输入。
 - fork 后继承的句柄拒绝调用；库曾初始化后，子进程必须 exec 才可重新使用该库。
 - 不修改宿主 SIGINT/SIGTERM 处理、不重定向 stdout/stderr、不自动 sudo，不提高
   RLIMIT_MEMLOCK。缺权限或缺运行库应由宿主处理，降级为增强缺失。
@@ -90,19 +104,28 @@ free 会先 stop 并丢弃尚未取出的队列数据；已取出的事件独立
   last_error 是可被其他线程或后台诊断覆盖的最近信息。
 - Rust unwind panic 在 FFI/工作线程边界捕获；不能隔离 C 段错误、内存破坏、abort
   或进程级内存耗尽。库崩溃仍可能终止 ICAgent，线程并非进程故障隔离。
-- Go 不应把 Go 字符串/切片或未固定的 Go 指针留给后台线程。配置用 C.CString
-  传入后可立即释放；poll 输出指针数组使用 C.malloc；事件内容复制到 Go 后释放。
+- Go不应把Go字符串/切片或未固定的Go指针留给后台线程。config_path用C.CString传入后可立即释放；
+  JSON文件在set_config返回后可改删；poll输出指针数组使用C.malloc；事件内容复制到Go后释放。
 
-## ABI v2 配置与自动发现
+## ABI v4 JSON配置与自动发现
 
-本版本修改了配置/统计结构，**必须使用配套 v2 头文件重新编译宿主**，不能与旧
-v1 二进制混用；业务 marker ABI 仍是 v1。清零 `AgentsightConfig`，填写
-`struct_size=sizeof(...)`、`abi_version=AGENTSIGHT_ABI_VERSION` 即可使用默认配置。
-不再由 ICAgent 提供 PID、Python 路径、marker 路径或四个偏移。
+本版移除公开`AgentsightConfig`，`agentsight_set_config`只接受JSON文件绝对路径。
+**必须先确认库和配套头文件均为ABI v4并重新编译宿主**；不要尝试旧struct指针调用，业务marker ABI仍是v1。
+不再由ICAgent提供PID、Python路径、marker路径、四个偏移、struct_size/abi_version/event_mask。
 
-- `procfs_root`：默认 `/proc`；必须是宿主 PID 视图且采集进程在宿主 PID namespace。
-- `discovery_interval_ms`：默认 1000，允许 100～60000；扫描不是零延迟发现。
-- `queue_capacity`、`max_queue_bytes`：控制用户态有界队列。
+JSON顶层只允许`events`、`queue_capacity`、`max_queue_bytes`、`discovery_interval_ms`、`procfs_root`。
+`events`必填非空，只接受9个完整`AGENTSIGHT_SELECT_*`名称并去重，无默认；DEFAULT/ALL宏名称、空数组、
+未知字段、重复key、显式null、错误类型、负数/小数/溢出及嵌入NUL均拒绝。
+`examples/go/config.json`列出原默认8类，`config-open-write.json`是最小open/write示例。
+
+- `procfs_root`：缺省或空串为`/proc`；必须是宿主PID视图且采集进程在宿主PID namespace。
+- `discovery_interval_ms`：缺省或0为1000，非零允许100～60000；扫描不是零延迟发现。
+- `queue_capacity`：缺省或0为1024，非零最大65536；`max_queue_bytes`缺省或0为16MiB，非零1024～1GiB。
+- 配置文件最大64KiB，以O_NONBLOCK打开并确认regular file；读取/解析/校验全部成功后一次性应用。
+- 失败保留旧配置；运行中或队列未排空返回`-EBUSY`。文件改删不影响已加载配置，无热更新。
+
+完整字段定义和9个精确事件名称见[动态库接口说明](docs/01-动态库接口说明.md)。选择仍控制BPF源头，
+保留必要的FD/关联辅助探针；更新仍需stop、drain、set_config、start。
 
 库扫描进程实际映射的 `libagentsight_tool_marker.so` 并检查三个约定符号，选择唯一
 独立业务根进程。fork 后继承 marker 的已观察子进程不成为新根；多个独立候选则
@@ -139,19 +162,18 @@ ring buffer、解析临时内存和已交给宿主的事件不在此预算内。
 
 ## 事件及已有 span 的增强
 
-仅向外返回具有有效且 sampled 的 `trace_id + parent_span_id` 的文件 open/write/
-rename 和进程 exec 事件。ID 在事件产生时已由 BPF 快照，不在读取时重新查上下文。
+仅向外返回具有有效且 sampled 的 `trace_id + parent_span_id` 的文件open/write/rename/
+delete/truncate/read、目录create/delete及进程exec事件。ID在产生时由BPF快照。
 JSON 保留 `agentsight_task_id`、`agentsight_bound_task_id`、
 `agentsight_correlation_source`、路径、聚合计数、字节数及已采到的 syscall 结果。
 不保证每个事件都有成功/失败结果：没有结果的操作不能被解释为已成功。
 
 接入方需创建一个**新的证据子 span**，复用 trace ID，以 parent_span_id 作为父 span，
 分配新 span ID。不要重写、重新结束或重新上报已经结束的原 tool span。
-对齐原增强转换逻辑时：只读 open 对应 `agentsight.file.open`（检查 flags 的
-访问模式位），write/rename/exec 分别映射为 `agentsight.file.write`、
-`agentsight.file.rename`、`agentsight.process.exec`。其余 open 可按产品策略过滤；
-不要重复创建 LLM span。rename 的负 syscall_return 表示失败；聚合 write 不是
-一条原始 syscall。协议并未为未观测的结果或耗时补造证据。
+按九类生成agentsight.file.*、agentsight.dir.*或agentsight.process.exec；本版保留各种open
+访问模式，不套用旧只读过滤。文件逐次结果有返回值/errno和耗时；read/write按errno聚合，
+包含0返回及失败。O_TRUNC可同时产生open/truncate语义，不能合计为两次调用。
+详见[功能与边界](docs/03-当前版本功能与边界.md)，不重复创建LLM span或补造未知结果。
 
 timestamp_ns 是内核 CLOCK_MONOTONIC；wall_time_ns 使用本机双时钟锚点估算 Unix
 纳秒，可供宿主构造时间。duration_ns=0 表示未知。保留原始时间便于校准，不承诺
@@ -160,7 +182,7 @@ timestamp_ns 是内核 CLOCK_MONOTONIC；wall_time_ns 使用本机双时钟锚�
 ## 统计与限制
 
 get_stats 还返回目标状态/PID/启动代次、适配方式、扫描错误、挂载尝试/失败和卸载数。
-`kernel_ring_dropped` 统计增强 open/rename/exec/exit 探针的 ring-buffer 申请失败；
+`kernel_ring_dropped` 统计增强逐次文件结果及rename/exec/exit等路径的ring-buffer申请失败；
 `supported_counters` 的 `AGENTSIGHT_STATS_KERNEL_RING` 位表明提供该项。
 并返回生命周期状态、记录过滤/解析失败、入队/出队、队列满丢弃、序列化
 丢弃、后台错误/诊断、排队量和已有聚合 map 溢出统计。聚合溢出是既有计数器的
@@ -169,6 +191,8 @@ get_stats 还返回目标状态/PID/启动代次、适配方式、扫描错误�
 
 继续继承当前穿刺的 CPython 版本、Task/PyContext/PID 复用、固定 map 容量/链深、
 后台任务、远程 MCP 等限制。本次没有增加通用生产化兼容性、脱敏或租户鉴权机制。
+既有自动发现停止路径曾偶发超过测试10秒期限，后续成功不能排除间歇延迟；本任务不修复该风险，
+不承诺stop硬时限，宿主应在可等待的生命周期线程执行停止并保持handle/库有效。
 路径和命令行可能敏感，接入方应在上报前实施过滤/脱敏。
 
 ## 验证与接入状态
@@ -181,9 +205,10 @@ callback 和真实 BPF 检查 ID、四种关联来源、异常、重启及关闭
 `tests/test_discovery.py` 验证延迟加载、同 PID exec、fork/已观察孤儿排除、进程重启
 和多根歧义。未知 stripped ELF 对照使用修改 Build ID 的独立测试副本，不修改系统 Python。
 
-Go 示例在交付目录中可执行 `GO111MODULE=off go run ./examples/go`，无参数只验证
-ABI/生命周期；真实采集使用 `-capture -seconds 30`，可选 `-procfs-root /proc`。
-它不是 ICAgent 插件实现。**ICAgent 内部接线、实际 Jaeger 上报、x86_64、cgroup
+Go示例在交付目录中可执行`GO111MODULE=off go run ./examples/go`，无参数只验证ABI/生命周期；
+真实采集使用`-capture -seconds 30 -config examples/go/config.json`，最小选择可换成`config-open-write.json`。
+它不是ICAgent插件实现。另有tests/e2e-go与test_jaeger_e2e.py进行公开ABI到OTLP/Jaeger验证，
+使用正式Jiuwen callback而非手工marker绑定。**ICAgent内部接线、x86_64、cgroup
 多容器隔离和生产性能必须由后续集成测试验证**。实际通过项以随包测试报告为准。
 
 替换头文件或 `.so` 后，应在示例/宿主包目录中强制重新编译（例如 `go build -a`）；

@@ -12,3 +12,6 @@
 /test_sslsniff_transport_identity
 /test_sslsniff_transport_identity_boringssl
 /test_sslsniff_output
+/libagentsight_tool_marker.so
+/test_correlated_file
+/test_python_async_state

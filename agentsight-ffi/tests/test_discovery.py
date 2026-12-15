@@ -49,6 +49,11 @@ def send(p, command, expected=None):
 def run(args):
     args.workdir.mkdir(parents=True, exist_ok=False)
     path = args.workdir / "capture.jsonl"
+    config = args.workdir / "capture-config.json"
+    config.write_text(json.dumps({"events": ["AGENTSIGHT_SELECT_FILE_OPEN", "AGENTSIGHT_SELECT_FILE_WRITE",
+        "AGENTSIGHT_SELECT_FILE_RENAME", "AGENTSIGHT_SELECT_PROCESS_EXEC", "AGENTSIGHT_SELECT_FILE_DELETE",
+        "AGENTSIGHT_SELECT_DIR_CREATE", "AGENTSIGHT_SELECT_DIR_DELETE", "AGENTSIGHT_SELECT_FILE_TRUNCATE"],
+        "discovery_interval_ms": 100}, indent=2) + "\n")
     processes, children = [], []
     def app(loaded=False, marker=None):
         cmd = [sys.executable, "-B", str(Path(__file__).resolve()), "--fixture", "--marker", str(marker or args.marker)]
@@ -83,7 +88,7 @@ def run(args):
         raise AssertionError(path.read_text())
     try:
         with path.open("w") as output, (args.workdir / "stderr").open("w") as error:
-            host = subprocess.Popen([str(args.capture)], stdin=subprocess.PIPE, stdout=output, stderr=error)
+            host = subprocess.Popen([str(args.capture), str(config)], stdin=subprocess.PIPE, stdout=output, stderr=error)
             processes.append(host)
             wait_state(1)
             if args.decoy_marker:

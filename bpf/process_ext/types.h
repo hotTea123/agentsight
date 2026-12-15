@@ -21,12 +21,17 @@ struct correlated_file_key {
 	__u32 pid;
 	__u32 tid;
 	__u32 event_type;
-	__u32 reserved;
+	__u32 syscall_errno;
 	__u64 task_id;
 	__u64 bound_task_id;
 	struct tool_span_context tool_context;
 	__u8 correlation_source;
 	__u8 correlation_reserved[7];
+	__u64 file_instance_id;
+	__u64 file_dev;
+	__u64 file_ino;
+	__u32 file_generation;
+	__u32 file_identity_reserved;
 	char filepath[MAX_FILENAME_LEN];
 };
 
@@ -39,29 +44,34 @@ struct agg_value {
 	char extra[MAX_FILENAME_LEN];
 };
 
+/* Keep timing storage separate from upstream non-correlated aggregation. */
+#define CORRELATED_FILE_AGG_MAX_ENTRIES 8192
+struct correlated_file_value {
+	__u64 count;
+	__u64 total_bytes;
+	__u64 first_ts; /* earliest syscall entry, not first aggregation time */
+	__u64 last_ts;  /* latest syscall return */
+	__u64 syscall_time_sum_ns;
+	__u64 max_syscall_duration_ns;
+	__u64 timed_count;
+	char comm[TASK_COMM_LEN];
+};
+
 struct exit_mem_info {
 	__u64 hiwater_rss;
 };
 
 struct pending_file_open {
-	int flags;
 	char filepath[MAX_FILENAME_LEN];
 };
 
-struct file_descriptor_key {
-	__u32 tgid;
-	int fd;
-};
-
-struct tracked_file_descriptor {
-	int flags;
+struct open_file_instance {
+	__u64 id;
+	__u64 dev;
+	__u64 ino;
+	__u32 generation;
+	__u32 mode;
 	char filepath[MAX_FILENAME_LEN];
-};
-
-struct pending_file_dup {
-	__u8 source_tracked;
-	__u8 reserved[3];
-	struct tracked_file_descriptor tracked;
 };
 
 enum process_ext_event_type {
@@ -71,6 +81,8 @@ enum process_ext_event_type {
 	EVENT_TYPE_FILE_TRUNCATE = 13,
 	EVENT_TYPE_CHDIR = 14,
 	EVENT_TYPE_WRITE = 15,
+	EVENT_TYPE_READ = 16,
+	EVENT_TYPE_DIR_DELETE = 17,
 	EVENT_TYPE_NET_BIND = 20,
 	EVENT_TYPE_NET_LISTEN = 21,
 	EVENT_TYPE_NET_CONNECT = 22,

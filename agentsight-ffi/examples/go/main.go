@@ -24,20 +24,21 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 	"unsafe"
 )
 
 func run() (result error) {
 	capture := flag.Bool("capture", false, "discover Jiuwen and capture; otherwise only check the ABI")
-	procfs := flag.String("procfs-root", "/proc", "host procfs path; host PID namespace is required")
+	config := flag.String("config", "examples/go/config.json", "JSON configuration file")
 	seconds := flag.Int("seconds", 10, "capture duration")
 	flag.Parse()
 	if *seconds <= 0 {
 		return fmt.Errorf("seconds must be positive")
 	}
-	if C.agentsight_abi_version() != C.AGENTSIGHT_ABI_VERSION {
-		return fmt.Errorf("AgentSight ABI mismatch")
+	if C.agentsight_abi_version() != 4 || C.agentsight_abi_version() != C.AGENTSIGHT_ABI_VERSION {
+		return fmt.Errorf("AgentSight ABI v4 is required")
 	}
 	var h *C.AgentsightHandle
 	if rc := C.agentsight_init(&h); rc != 0 {
@@ -81,15 +82,16 @@ func run() (result error) {
 		if err := check(C.agentsight_get_stats(h, &stats, C.sizeof_AgentsightStats)); err != nil {
 			return err
 		}
-		fmt.Printf("Go/cgo ABI smoke passed: eventfd=%d state=%d config=%d event=%d stats=%d\n", fd, stats.state, C.sizeof_AgentsightConfig, C.sizeof_AgentsightEvent, C.sizeof_AgentsightStats)
+		fmt.Printf("Go/cgo ABI smoke passed: eventfd=%d state=%d event=%d stats=%d\n", fd, stats.state, C.sizeof_AgentsightEvent, C.sizeof_AgentsightStats)
 		return nil
 	}
-	var cfg C.AgentsightConfig
-	cfg.struct_size = C.sizeof_AgentsightConfig
-	cfg.abi_version = C.AGENTSIGHT_ABI_VERSION
-	cfg.procfs_root = C.CString(*procfs)
-	defer C.free(unsafe.Pointer(cfg.procfs_root))
-	if err := check(C.agentsight_set_config(h, &cfg)); err != nil {
+	absoluteConfig, err := filepath.Abs(*config)
+	if err != nil {
+		return fmt.Errorf("resolve config path: %w", err)
+	}
+	configPath := C.CString(absoluteConfig)
+	defer C.free(unsafe.Pointer(configPath))
+	if err := check(C.agentsight_set_config(h, configPath)); err != nil {
 		return err
 	}
 	if err := check(C.agentsight_start(h)); err != nil {

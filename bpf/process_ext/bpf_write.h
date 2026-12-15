@@ -11,9 +11,11 @@
 
 static __always_inline int trace_write_enter_common(int fd)
 {
+	if (trace_python_async_context)
+		return span_file_save(span_file_fd_begin(AS_FILE_WRITE, fd, 0), NULL);
 	if (!trace_fs_mutations)
 		return 0;
-	if (!is_scope_tracked() || (!is_event_tracked() && !has_python_tool_context()))
+	if (!is_event_tracked())
 		return 0;
 
 	u64 id = bpf_get_current_pid_tgid();
@@ -23,6 +25,8 @@ static __always_inline int trace_write_enter_common(int fd)
 
 static __always_inline int trace_write_exit_common(long ret)
 {
+	if (trace_python_async_context)
+		return span_file_end(ret);
 	if (!trace_fs_mutations)
 		return 0;
 
@@ -36,33 +40,6 @@ static __always_inline int trace_write_exit_common(long ret)
 	if (ret <= 0)
 		return 0;
 
-	u32 zero = 0;
-	struct correlated_file_key *correlated_key =
-		bpf_map_lookup_elem(&correlated_file_key_scratch, &zero);
-	if (!correlated_key)
-		return 0;
-	__builtin_memset(correlated_key, 0, sizeof(*correlated_key));
-	correlated_key->pid = id >> 32;
-	correlated_key->event_type = EVENT_TYPE_WRITE;
-	bool correlated = fill_python_correlated_file_context(correlated_key);
-	struct file_descriptor_key fd_key = {
-		.tgid = correlated_key->pid,
-		.fd = fd,
-	};
-	struct tracked_file_descriptor *tracked =
-		bpf_map_lookup_elem(&tracked_file_descriptors, &fd_key);
-	if (correlated && tracked) {
-		bpf_probe_read_kernel_str(
-			correlated_key->filepath,
-			sizeof(correlated_key->filepath),
-			tracked->filepath);
-		update_correlated_file_agg_map(
-			correlated_key,
-			1,
-			(u64)ret,
-			NULL);
-		return 0;
-	}
 	if (!is_event_tracked())
 		return 0;
 
@@ -109,5 +86,19 @@ int trace_writev_exit(struct trace_event_raw_sys_exit *ctx)
 {
 	return trace_write_exit_common(ctx->ret);
 }
+
+/* File reads use the same bounded per-tool/path aggregation as writes, with
+ * failure errno in the key. No file contents or socket payloads are captured. */
+#define SPAN_READ(name) \
+SEC("tp/syscalls/sys_enter_" #name) \
+int trace_##name##_enter(struct trace_event_raw_sys_enter *ctx) { \
+	return span_file_save(span_file_fd_begin(AS_FILE_READ, ctx->args[0], 0), NULL); \
+} \
+SEC("tp/syscalls/sys_exit_" #name) \
+int trace_##name##_exit(struct trace_event_raw_sys_exit *ctx) { return span_file_end(ctx->ret); }
+SPAN_READ(read)
+SPAN_READ(pread64)
+SPAN_READ(readv)
+#undef SPAN_READ
 
 #endif /* __PROCESS_EXT_BPF_WRITE_H */

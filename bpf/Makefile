@@ -33,6 +33,7 @@ endif
 
 APPS = sslsniff stdiocap process test_process_utils test_process_filter test_process_ext_map_flush test_process_ext_types test_codex_offsets test_sslsniff_output test_sslsniff_transport_identity test_sslsniff_transport_identity_boringssl # minimal minimal_legacy uprobe kprobe fentry usdt sockfilter tc ksyscall
 MARKER_LIB = libagentsight_tool_marker.so
+APPS += test_correlated_file test_python_async_state
 
 # Experimental programs: built only via `make experimental` (or by name), not
 # shipped in the default build or embedded into the collector.
@@ -40,6 +41,7 @@ EXPERIMENTAL_APPS = browsertrace
 
 # All test programs (no BPF skeleton needed)
 TEST_APPS = test_process_utils test_process_filter test_process_ext_map_flush test_process_ext_types test_codex_offsets test_sslsniff_output test_sslsniff_transport_identity test_sslsniff_transport_identity_boringssl
+TEST_APPS += test_correlated_file test_python_async_state
 
 CARGO ?= $(shell which cargo)
 ifeq ($(strip $(CARGO)),)
@@ -123,7 +125,9 @@ help:
 test: unit-test
 	@$(MAKE) runtime-test
 
-unit-test: test_process_utils test_process_filter test_process_ext_map_flush test_process_ext_types test_codex_offsets test_sslsniff_output
+unit-test: test_process_utils test_process_filter test_process_ext_map_flush test_process_ext_types test_codex_offsets test_sslsniff_output test_correlated_file test_python_async_state
+	@./test_correlated_file
+	@./test_python_async_state
 	@echo "Running process_utils tests..."
 	@./test_process_utils
 	@echo ""
@@ -298,6 +302,12 @@ $(filter-out $(TEST_APPS),$(APPS) $(EXPERIMENTAL_APPS)): %: $(OUTPUT)/%.o $(LIBB
 	$(Q)$(CC) $(CFLAGS) $^ $(ALL_LDFLAGS) -lelf -lz -o $@
 
 # Special rules for test programs (no libbpf needed)
+test_correlated_file: tests/test_correlated_file.c process_ext/bpf_correlated_file.h process_ext/types.h process.h
+	$(Q)$(CC) $(CFLAGS) -I. $< -o $@
+
+test_python_async_state: tests/test_python_async_state.c process_ext/python_async_state.h process.h
+	$(Q)$(CC) $(CFLAGS) -I. $< -o $@
+
 test_process_utils: $(OUTPUT)/test_process_utils.o | $(OUTPUT)
 	$(call msg,BINARY,$@)
 	$(Q)$(CC) $(CFLAGS) $^ $(ALL_LDFLAGS) -o $@

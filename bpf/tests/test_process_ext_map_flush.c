@@ -14,6 +14,7 @@
 #include <unistd.h>
 #include <stdbool.h>
 #include <stdint.h>
+#define TEST_CORRELATED_BATCH
 
 #ifdef __linux__
 #include <linux/types.h>
@@ -304,7 +305,7 @@ static void test_rename_results(void)
 
 static int capture_print_correlated_file_json(
 	const struct correlated_file_key *key,
-	const struct agg_value *val,
+	const struct correlated_file_value *val,
 	char *buf,
 	size_t buf_size)
 {
@@ -543,7 +544,7 @@ static void test_print_summary_json_newline_terminated(void)
 	test_assert(buf[n - 1] == '\n', "output ends with newline");
 }
 
-static void test_print_correlated_write_and_rename_json(void)
+static void test_print_correlated_write_json(void)
 {
 	printf("\n" BLUE "Testing correlated file JSON:" RESET "\n");
 
@@ -555,7 +556,7 @@ static void test_print_correlated_write_and_rename_json(void)
 		.bound_task_id = 0xaaaabbbbccccULL,
 		.correlation_source = ASYNC_CORRELATION_TASK,
 	};
-	struct agg_value val = {
+	struct correlated_file_value val = {
 		.count = 2,
 		.total_bytes = 142,
 		.last_ts = 9876543210ULL,
@@ -577,22 +578,114 @@ static void test_print_correlated_write_and_rename_json(void)
 	            "write output keeps total bytes");
 	test_assert(strstr(buf, "\"agentsight_correlation_source\":\"task\"") != NULL,
 	            "write output keeps task correlation");
-
-	key.event_type = EVENT_TYPE_FILE_RENAME;
-	strncpy(val.extra, "/tmp/context.json", sizeof(val.extra) - 1);
-	n = capture_print_correlated_file_json(&key, &val, buf, sizeof(buf));
-	test_assert(n > 0, "correlated rename output is non-empty");
-	test_assert(strstr(buf, "\"event\":\"FILE_RENAME\"") != NULL,
-	            "rename output has FILE_RENAME event");
-	test_assert(strstr(buf, "\"source_path\":\"/tmp/context.tmp\"") != NULL,
-	            "rename output keeps source path");
-	test_assert(strstr(buf, "\"destination_path\":\"/tmp/context.json\"") != NULL,
-	            "rename output keeps destination path");
 }
 
 /* ======================================================================== */
 /* Summary                                                                   */
 /* ======================================================================== */
+
+static void result_sink(void *context, int kind, const char *data, size_t length)
+{
+	if (kind == 0 && length < 4096) {
+		memcpy(context, data, length);
+		((char *)context)[length] = 0;
+	}
+}
+
+static void test_span_file_results(void)
+{
+	struct event e = {.type = EVENT_TYPE_FILE_RESULT, .pid = 42, .tid = 43,
+		.timestamp_ns = 1234, .duration_ns = 51, .correlation_source = ASYNC_CORRELATION_TASK};
+	strcpy(e.file_result.filepath, "relative\\\"file");
+	e.file_result.dirfd = 7;
+	memset(e.tool_context.trace_id, 0x11, TRACE_ID_SIZE);
+	memset(e.tool_context.span_id, 0x22, SPAN_ID_SIZE);
+	unsigned kinds[] = {AS_FILE_OPEN, AS_FILE_DELETE, AS_DIR_CREATE, AS_DIR_DELETE, AS_FILE_TRUNCATE};
+	const char *names[] = {"FILE_OPEN", "FILE_DELETE", "DIR_CREATE", "DIR_DELETE", "FILE_TRUNCATE"};
+	char buf[4096], expected[100];
+	for (unsigned i = 0; i < sizeof(kinds)/sizeof(kinds[0]); i++) {
+		e.file_result.kind = kinds[i];
+		for (int failure = 0; failure <= 1; failure++) {
+			e.file_result.result = failure ? -13 : 0;
+			buf[0] = 0;
+			as_output_set_sink(result_sink, buf);
+			bool emitted = print_span_file_json(&e);
+			as_output_set_sink(NULL, NULL);
+			snprintf(expected, sizeof(expected), "\"event\":\"%s\"", names[i]);
+			test_assert(emitted && strstr(buf, expected), "file result retains event kind");
+			test_assert(strstr(buf, failure ? "\"outcome\":\"error\"" : "\"outcome\":\"success\""), "file result outcome");
+			test_assert(strstr(buf, failure ? "\"syscall_errno\":13" : "\"syscall_errno\":0"), "file result errno");
+			test_assert(strstr(buf, "\"dirfd\":7") && strstr(buf, "\"duration_ns\":51"), "file result dirfd and duration");
+		}
+	}
+	e.file_result.variant = 4;
+	e.file_result.result = 9;
+	as_output_set_sink(result_sink, buf);
+	print_span_file_json(&e);
+	as_output_set_sink(NULL, NULL);
+	test_assert(strstr(buf, "\"syscall_name\":\"openat2\"") && strstr(buf, "\"requested_length\":0"), "O_TRUNC reports original syscall and zero length");
+	e.correlation_source = ASYNC_CORRELATION_NONE;
+	test_assert(!print_span_file_json(&e), "unbound result is not evidence");
+	struct correlated_file_key key = {.pid = 42, .event_type = EVENT_TYPE_READ,
+		.syscall_errno = 9, .correlation_source = ASYNC_CORRELATION_TASK};
+	struct correlated_file_value val = {.count = 2, .first_ts = 100, .last_ts = 120,
+		.timed_count = 2, .syscall_time_sum_ns = 8, .max_syscall_duration_ns = 5};
+	as_output_set_sink(result_sink, buf);
+	print_correlated_file_json(&key, &val);
+	as_output_set_sink(NULL, NULL);
+	test_assert(strstr(buf, "\"event\":\"FILE_READ\"") && strstr(buf, "\"total_bytes\":0"), "failed read keeps zero bytes");
+	test_assert(strstr(buf, "\"syscall_errno\":9") && strstr(buf, "\"aggregated\":true"), "read failure aggregation");
+	test_assert(strstr(buf, "\"first_timestamp_ns\":100") && strstr(buf, "\"last_timestamp_ns\":120"), "read observation interval");
+	test_assert(strstr(buf, "\"timestamp\":100") && strstr(buf, "\"duration_ns\":20"), "aggregate span starts at first entry and covers interval");
+	test_assert(strstr(buf, "\"elapsed_time_with_gaps_ns\":20") && strstr(buf, "\"syscall_time_sum_ns\":8"), "coverage and syscall sum remain different");
+	test_assert(strstr(buf, "\"max_syscall_duration_ns\":5") && strstr(buf, "\"timing_complete\":true"), "maximum and timing completeness exported");
+	val.timed_count = 1;
+	as_output_set_sink(result_sink, buf);
+	print_correlated_file_json(&key, &val);
+	as_output_set_sink(NULL, NULL);
+	test_assert(strstr(buf, "\"timing_complete\":false") && !strstr(buf, "\"duration_ns\":"), "incomplete timing is not presented as zero latency");
+}
+
+static unsigned batch_records, batch_emitted;
+static bool batch_error;
+int bpf_map_lookup_and_delete_batch(int fd, void *in, void *out, void *keys,
+	void *values, uint32_t *count, const struct bpf_map_batch_opts *opts)
+{
+	(void)fd; (void)in; (void)out; (void)opts;
+	if (batch_error) { errno = EINVAL; return -1; }
+	struct correlated_file_key *k = keys;
+	struct correlated_file_value *v = values;
+	*count = batch_records;
+	for (unsigned i = 0; i < batch_records; i++) {
+		k[i].pid = i + 1;
+		k[i].event_type = EVENT_TYPE_READ;
+		k[i].correlation_source = ASYNC_CORRELATION_TASK;
+		v[i].count = v[i].timed_count = 1;
+		v[i].first_ts = 100; v[i].last_ts = 120;
+		v[i].syscall_time_sum_ns = v[i].max_syscall_duration_ns = 20;
+	}
+	batch_records = 0;
+	errno = ENOENT; /* valid non-empty final batch */
+	return -1;
+}
+static void batch_sink(void *unused, int kind, const char *data, size_t length)
+{
+	(void)unused; (void)data; (void)length;
+	if (kind == 0) batch_emitted++;
+}
+static void test_correlated_batch_flush(void)
+{
+	as_output_set_sink(batch_sink, NULL);
+	batch_records = 100;
+	flush_pid_from_correlated_file_agg_map(1, 42);
+	test_assert(batch_emitted == 100, "exit flush drains more than 64 entries once, including ENOENT final batch");
+	flush_correlated_file_agg_map(1);
+	test_assert(batch_emitted == 100, "second flush does not duplicate consumed entries");
+	batch_error = true;
+	flush_correlated_file_agg_map(1);
+	test_assert(batch_emitted == 100, "failed batch does not serialize uninitialized values");
+	as_output_set_sink(NULL, NULL);
+}
 
 static void print_test_summary(void)
 {
@@ -633,8 +726,10 @@ int main(void)
 	test_print_summary_json_optional_extra();
 	test_print_summary_json_escaped_fields();
 	test_print_summary_json_newline_terminated();
-	test_print_correlated_write_and_rename_json();
+	test_print_correlated_write_json();
 	test_rename_results();
+	test_span_file_results();
+	test_correlated_batch_flush();
 
 	print_test_summary();
 	return (tests_failed > 0) ? 1 : 0;

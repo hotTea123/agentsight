@@ -111,50 +111,7 @@ static __always_inline void update_agg_map(struct agg_key *key, u64 count, u64 b
 	}
 }
 
-static __noinline void update_correlated_file_agg_map(
-	struct correlated_file_key *key,
-	u64 count,
-	u64 bytes,
-	const char *extra_user_path)
-{
-	struct agg_value *val = bpf_map_lookup_elem(&correlated_file_agg_map, key);
-	if (val) {
-		__sync_fetch_and_add(&val->count, count);
-		if (bytes)
-			__sync_fetch_and_add(&val->total_bytes, bytes);
-		val->last_ts = bpf_ktime_get_ns();
-		bpf_get_current_comm(val->comm, sizeof(val->comm));
-		if (extra_user_path)
-			bpf_probe_read_user_str(val->extra, sizeof(val->extra), extra_user_path);
-	} else {
-		u32 zero = 0;
-		struct agg_value *new_val = bpf_map_lookup_elem(&agg_value_scratch, &zero);
-		if (!new_val)
-			return;
-		__builtin_memset(new_val, 0, sizeof(*new_val));
-		new_val->count = count;
-		new_val->total_bytes = bytes;
-		new_val->first_ts = bpf_ktime_get_ns();
-		new_val->last_ts = new_val->first_ts;
-		bpf_get_current_comm(new_val->comm, sizeof(new_val->comm));
-		if (extra_user_path &&
-		    bpf_probe_read_user_str(
-			new_val->extra,
-			sizeof(new_val->extra),
-			extra_user_path) < 0)
-			return;
-		if (bpf_map_update_elem(
-			&correlated_file_agg_map,
-			key,
-			new_val,
-			BPF_NOEXIST) < 0) {
-			u32 zero = 0;
-			u64 *overflow = bpf_map_lookup_elem(&agg_overflow_count, &zero);
-			if (overflow)
-				__sync_fetch_and_add(overflow, 1);
-		}
-	}
-}
+#include "process_ext/bpf_correlated_file.h"
 
 /* Format "fd=N" into a detail buffer without bpf_snprintf */
 static __always_inline void format_fd_detail(char *buf, int buf_len, int fd)

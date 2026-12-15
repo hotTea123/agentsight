@@ -13,6 +13,17 @@ build-vis:
 build-bpf:
 	make -C bpf
 
+build-ffi: FFI_TARGET_DIR := $(or $(CARGO_TARGET_DIR),agentsight-ffi/target)
+build-ffi:
+	$(MAKE) -C bpf libagentsight_tool_marker.so
+	cargo build --release --locked --manifest-path agentsight-ffi/Cargo.toml --target-dir "$(FFI_TARGET_DIR)"
+	mkdir -p agentsight-ffi/lib
+	@set -eu; \
+		stage=$$(mktemp -d agentsight-ffi/lib/.build-XXXXXX); \
+		trap 'rm -rf "$$stage"' EXIT; \
+		cp "$(FFI_TARGET_DIR)/release/libagentsight.so" bpf/libagentsight_tool_marker.so "$$stage/"; \
+		mv -f "$$stage"/*.so agentsight-ffi/lib/
+
 build-rust:
 	cd ext/vis && cargo build --release
 	cd collector && AGENTSIGHT_SYNC_VENDOR=$(SYNC_VENDOR) cargo build --release
@@ -65,4 +76,4 @@ test-vis:
 	cd ext/vis/web && npm ci && npm test && npm run build
 	cmp ext/vis/web/dist/repository-nebula.iife.js ext/vis/vendor/vis/repository-nebula.iife.js
 
-.PHONY: build build-frontend build-vis build-bpf build-rust clean install test test-vis
+.PHONY: build build-frontend build-vis build-bpf build-ffi build-rust clean install test test-vis

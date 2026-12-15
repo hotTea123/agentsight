@@ -134,17 +134,16 @@ pub(super) fn run(s: &Arc<Shared>, cfg: &Config, ready: &mpsc::SyncSender<i32>) 
                     let paths = target.paths();
                     let raw = CoreConfig {
                         pid: target.process.pid,
-                        cgroup_children: 0,
                         marker_path: paths[0].as_ptr(),
                         asyncio_path: paths[1].as_ptr(),
                         python_path: paths[2].as_ptr(),
-                        cgroup_path: ptr::null(),
                         task_step_offset: adaptation.offsets[0],
                         task_init_offset: adaptation.offsets[1],
                         context_copy_offset: adaptation.offsets[2],
                         context_run_offset: adaptation.offsets[3],
                         symbol_mask: adaptation.symbol_mask,
                         procfs_root: cfg.procfs_root.as_ptr(),
+                        event_mask: cfg.event_mask,
                     };
                     lock(&s.data).stats.attach_attempts += 1;
                     let guard = CoreGuard;

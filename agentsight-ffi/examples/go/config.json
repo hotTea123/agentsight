@@ -1,0 +1,16 @@
+{
+  "events": [
+    "AGENTSIGHT_SELECT_FILE_OPEN",
+    "AGENTSIGHT_SELECT_FILE_WRITE",
+    "AGENTSIGHT_SELECT_FILE_RENAME",
+    "AGENTSIGHT_SELECT_PROCESS_EXEC",
+    "AGENTSIGHT_SELECT_FILE_DELETE",
+    "AGENTSIGHT_SELECT_DIR_CREATE",
+    "AGENTSIGHT_SELECT_DIR_DELETE",
+    "AGENTSIGHT_SELECT_FILE_TRUNCATE"
+  ],
+  "queue_capacity": 1024,
+  "max_queue_bytes": 16777216,
+  "discovery_interval_ms": 1000,
+  "procfs_root": "/proc"
+}
