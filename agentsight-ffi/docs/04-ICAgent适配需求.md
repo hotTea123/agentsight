@@ -26,7 +26,8 @@ ICAgent加载libagentsight，消费已关联的系统证据，生成原始工具
 
 | 事项 | 责任方 |
 |---|---|
-| 创建正式tool span、加载marker、bind/unbind | Jiuwen侵入式插桩维护方 |
+| 创建正式 tool span | Jiuwen 原有观测链路 |
+| 加载 ABI v2 marker、bind/switch/unbind | AgentArts SDK 维护方 |
 | 自动发现、Python适配、挂载/卸载、系统行为采集、工具身份关联 | libagentsight维护方 |
 | 公开事件格式、状态错误、当前支持的丢弃统计 | libagentsight维护方 |
 | 加载配置启停、读取释放、转换span、资源归属、安全处理、上报和宿主指标 | ICAgent团队 |

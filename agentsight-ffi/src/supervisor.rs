@@ -131,12 +131,12 @@ pub(super) fn run(s: &Arc<Shared>, cfg: &Config, ready: &mpsc::SyncSender<i32>) 
                         }
                     };
                     progress(s, AGENTSIGHT_TARGET_ATTACHING, previous, 0, "");
-                    let paths = target.paths();
+                    let (marker, legacy) = target.paths();
                     let raw = CoreConfig {
                         pid: target.process.pid,
-                        marker_path: paths[0].as_ptr(),
-                        asyncio_path: paths[1].as_ptr(),
-                        python_path: paths[2].as_ptr(),
+                        marker_path: marker.as_ptr(),
+                        asyncio_path: legacy.as_ref().map_or(ptr::null(), |p| p[0].as_ptr()),
+                        python_path: legacy.as_ref().map_or(ptr::null(), |p| p[1].as_ptr()),
                         task_step_offset: adaptation.offsets[0],
                         task_init_offset: adaptation.offsets[1],
                         context_copy_offset: adaptation.offsets[2],

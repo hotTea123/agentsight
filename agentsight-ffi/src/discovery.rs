@@ -13,6 +13,7 @@ use std::{
 };
 
 const MARKER: &str = "libagentsight_tool_marker.so";
+const MARKER_SWITCH: u32 = 1 << 7;
 const MAX_PROC_BYTES: u64 = 4 * 1024 * 1024;
 const KNOWN_PYTHON: &str = "d190c32fa97c85641233f1a813582deecb960b8c";
 const KNOWN_ASYNCIO: &str = "1007e17e3911f3b90839a8823bc3228925b817d0";
@@ -161,23 +162,24 @@ pub(super) struct Target {
     pub process: ProcessKey,
     exe: FileStamp,
     marker: MappedFile,
-    asyncio: MappedFile,
-    runtime: MappedFile,
+    // Only marker v1 requires CPython ELF files.
+    legacy: Option<[MappedFile; 2]>,
 }
 impl Target {
     pub fn same_instance(&self, other: &Self) -> bool {
         self.process == other.process
             && self.exe == other.exe
             && self.marker.stamp == other.marker.stamp
-            && self.asyncio.stamp == other.asyncio.stamp
-            && self.runtime.stamp == other.runtime.stamp
+            && self.legacy.as_ref().map(|p| [&p[0].stamp, &p[1].stamp])
+                == other.legacy.as_ref().map(|p| [&p[0].stamp, &p[1].stamp])
     }
-    pub fn paths(&self) -> [CString; 3] {
-        [
+    pub fn paths(&self) -> (CString, Option<[CString; 2]>) {
+        (
             self.marker.pinned_path(),
-            self.asyncio.pinned_path(),
-            self.runtime.pinned_path(),
-        ]
+            self.legacy
+                .as_ref()
+                .map(|p| [p[0].pinned_path(), p[1].pinned_path()]),
+        )
     }
     pub fn unchanged(&self, root: &Path) -> bool {
         if read_process(root, self.process.pid).map(|p| p.key).ok() != Some(self.process) {
@@ -186,8 +188,8 @@ impl Target {
         fs::metadata(root.join(format!("{}/exe", self.process.pid)))
             .map(FileStamp::from)
             .is_ok_and(|stamp| stamp == self.exe)
-            && [&self.marker, &self.asyncio, &self.runtime]
-                .iter()
+            && std::iter::once(&self.marker)
+                .chain(self.legacy.iter().flatten())
                 .all(|f| {
                     f.file
                         .metadata()
@@ -197,8 +199,6 @@ impl Target {
     }
     pub fn adapt(&self) -> Result<Adaptation, String> {
         let marker = inspect(&self.marker.file)?;
-        let asyncio = inspect(&self.asyncio.file)?;
-        let runtime = inspect(&self.runtime.file)?;
         let machine = if cfg!(target_arch = "aarch64") {
             183
         } else if cfg!(target_arch = "x86_64") {
@@ -206,23 +206,35 @@ impl Target {
         } else {
             0
         };
-        if machine == 0
-            || [marker.machine, asyncio.machine, runtime.machine]
-                .iter()
-                .any(|m| *m != machine)
-        {
+        if machine == 0 || marker.machine != machine {
             return Err("target ELF architecture does not match this library".into());
         }
         if marker.symbols & 0x70 != 0x70 {
             return Err("marker is missing the agreed ABI symbols".into());
         }
+        if marker.symbols & MARKER_SWITCH != 0 {
+            return Ok(Adaptation {
+                method: super::AGENTSIGHT_ADAPT_MARKER,
+                offsets: [0; 4],
+                symbol_mask: 0,
+            });
+        }
+        let [module, python] = self
+            .legacy
+            .as_ref()
+            .ok_or("marker changed during discovery")?;
+        let asyncio = inspect(&module.file)?;
+        let runtime = inspect(&python.file)?;
+        if asyncio.machine != machine || runtime.machine != machine {
+            return Err("target ELF architecture does not match this library".into());
+        }
         let adaptation = select_adaptation(&asyncio, &runtime)?;
         for (i, off) in adaptation.offsets.iter().enumerate() {
             if adaptation.symbol_mask & (1 << i) == 0 {
                 let fd = if i < 2 {
-                    self.asyncio.file.as_raw_fd()
+                    module.file.as_raw_fd()
                 } else {
-                    self.runtime.file.as_raw_fd()
+                    python.file.as_raw_fd()
                 };
                 if unsafe { as_validate_code_offset(fd, *off) } != 0 {
                     return Err("profile offset is outside executable file data".into());
@@ -458,42 +470,49 @@ impl Scanner {
                 .filter(|m| m.path.file_name().is_some_and(|n| n == MARKER))
                 .collect(),
         )?;
-        let asyncio = unique(
-            maps.iter()
-                .filter(|m| {
-                    m.path.file_name().is_some_and(|n| {
-                        n.as_bytes().starts_with(b"_asyncio.") && n.as_bytes().ends_with(b".so")
-                    })
-                })
-                .collect(),
-        )?;
-        let shared = maps
-            .iter()
-            .filter(|m| {
-                m.path
-                    .file_name()
-                    .is_some_and(|n| n.as_bytes().starts_with(b"libpython3."))
-            })
-            .collect::<Vec<_>>();
-        let runtime = if inspect(&exe_file)
-            .is_ok_and(|elf| elf.python_version != 0 && elf.symbols & 4 != 0)
-        {
-            Some(MappedFile {
-                file: exe_file,
-                stamp: exe.clone(),
-            })
-        } else {
-            unique(shared)?
-        };
-        let (Some(marker), Some(asyncio), Some(runtime)) = (marker, asyncio, runtime) else {
+        let Some(marker) = marker else {
             return Ok(None);
+        };
+        let legacy = if inspect(&marker.file)?.symbols & MARKER_SWITCH != 0 {
+            None
+        } else {
+            let asyncio = unique(
+                maps.iter()
+                    .filter(|m| {
+                        m.path.file_name().is_some_and(|n| {
+                            n.as_bytes().starts_with(b"_asyncio.") && n.as_bytes().ends_with(b".so")
+                        })
+                    })
+                    .collect(),
+            )?;
+            let shared = maps
+                .iter()
+                .filter(|m| {
+                    m.path
+                        .file_name()
+                        .is_some_and(|n| n.as_bytes().starts_with(b"libpython3."))
+                })
+                .collect::<Vec<_>>();
+            let runtime = if inspect(&exe_file)
+                .is_ok_and(|elf| elf.python_version != 0 && elf.symbols & 4 != 0)
+            {
+                Some(MappedFile {
+                    file: exe_file,
+                    stamp: exe.clone(),
+                })
+            } else {
+                unique(shared)?
+            };
+            let (Some(asyncio), Some(runtime)) = (asyncio, runtime) else {
+                return Ok(None);
+            };
+            Some([asyncio, runtime])
         };
         let target = Target {
             process: p.key,
             exe,
             marker,
-            asyncio,
-            runtime,
+            legacy,
         };
         if !target.unchanged(root) {
             return Err("process changed during discovery".into());

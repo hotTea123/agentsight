@@ -12,8 +12,7 @@ import time
 
 
 def fixture(args):
-    import asyncio  # Load the actual _asyncio ELF before the delayed marker.
-    assert asyncio.new_event_loop
+    # Marker ABI 2 discovery must also work without importing asyncio.
     marker = ctypes.CDLL(str(args.marker)) if args.loaded else None
     print("FIXTURE", flush=True)
     for command in sys.stdin:
@@ -100,6 +99,7 @@ def run(args):
             assert not any(v["target_state"] == 3 for v in states())
             send(first, "load", "LOADED")
             ready = wait_state(3, first.pid)
+            assert ready["adaptation"] == 3, ready
             send(first, "exec", "FIXTURE")
             ready = wait_state(3, first.pid, ready["generation"] + 1)
             child = int(send(first, "fork")); children.append(child)

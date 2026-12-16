@@ -7,7 +7,7 @@
 #include <unistd.h>
 int main(int argc, char **argv)
 {
-    assert(argc == 4);
+    assert(argc == 4 || argc == 5);
     struct as_elf_info full, stripped, unknown;
     int a = open(argv[1], O_RDONLY), b = open(argv[2], O_RDONLY), c = open(argv[3], O_RDONLY);
     assert(a >= 0 && b >= 0 && c >= 0);
@@ -19,6 +19,14 @@ int main(int argc, char **argv)
     assert(as_validate_code_offset(a, 0) < 0);
     assert(as_validate_code_offset(a, UINT64_MAX) < 0);
     assert(as_inspect_elf(-1, &unknown) < 0);
+    if (argc == 5) {
+        struct as_elf_info marker;
+        int fd = open(argv[4], O_RDONLY);
+        assert(fd >= 0);
+        assert(as_inspect_elf(fd, &marker) == 0);
+        assert(marker.symbols == 0xf0 && marker.python_version == 0);
+        close(fd);
+    }
     close(a); close(b); close(c);
     puts("ELF symbols, stripped symbols, Build ID, version and offset bounds passed");
     return 0;

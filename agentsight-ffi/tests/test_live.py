@@ -30,11 +30,16 @@ async def worker(args):
 
     work = args.workdir
     exporter = InMemorySpanExporter()
-    init_observability(ObservabilityConfig(
-        service_name="agentsight-ffi-acceptance", backend="otlp",
-        agentsight_tool_enhancement_enabled=args.mode != "off",
-        agentsight_marker_library=str(args.marker),
-    ), span_exporter_override=exporter)
+    processors = ()
+    if args.mode != "off":
+        from agentarts_instrumentation.openjiuwen.agentsight import AgentSightSpanProcessor
+        processor = AgentSightSpanProcessor(str(args.marker))
+        assert processor.available, "AgentSight marker ABI 2 or SDK hooks unavailable"
+        processors = (processor,)
+    init_observability(
+        ObservabilityConfig(service_name="agentsight-ffi-acceptance", backend="otlp"),
+        span_exporter_override=exporter, additional_span_processors=processors,
+    )
     sync_agent_observability()
     observed = []
 
@@ -139,11 +144,13 @@ def run(args, mode, host_first=False):
         "AGENTSIGHT_SELECT_DIR_CREATE", "AGENTSIGHT_SELECT_DIR_DELETE", "AGENTSIGHT_SELECT_FILE_TRUNCATE"],
         "discovery_interval_ms": 100})
     save(work / "config/config.yaml", {
-        "agent_observability": {"enabled": True, "service_name": "agentsight-ffi-acceptance", "agentsight_tool_enhancement_enabled": mode != "off", "agentsight_marker_library": str(args.marker)},
+        "agent_observability": {"enabled": True, "service_name": "agentsight-ffi-acceptance"},
         "react": {"evolution": {"skill_evolution": False}},
     })
     env = os.environ | {
         "PYTHONDONTWRITEBYTECODE": "1",
+        "agentsight_tool_enhancement_enabled": "false",
+        "agentarts_agentops_otel_agent_apm_enable": "off",
         "JIUWENSWARM_DATA_DIR": str(work), "JIUWENSWARM_CONFIG_DIR": str(work / "config"),
     }
     if mode == "unsupported":
@@ -163,11 +170,8 @@ def run(args, mode, host_first=False):
             if host is None:
                 host = subprocess.Popen([str(args.capture), str(capture_config)], stdin=subprocess.PIPE, stdout=capture, stderr=errlog)
             for round_id in range(2):
-                readiness = "READY" if mode == "on" else "STARTED"
+                readiness = "READY" if mode != "off" else "STARTED"
                 wait_until(lambda: (work / "capture.jsonl").read_text().count(readiness) >= round_id + 1, [app, host])
-                if mode == "unsupported":
-                    wait_until(lambda: (work / "capture.jsonl").read_text().count("DIAGNOSTIC") >= round_id + 1, [app, host])
-                    assert "no verified Build ID profile" in (work / "capture.jsonl").read_text()
                 # The C test host must only have threads, never a collector child.
                 children = [p.read_text().strip() for p in Path(f"/proc/{host.pid}/task").glob("*/children")]
                 assert not any(children), children
@@ -189,7 +193,7 @@ def run(args, mode, host_first=False):
 
     expected = json.loads((work / "expected.json").read_text())
     spans = json.loads((work / "spans.json").read_text())
-    formal = {(s["trace_id"], s["span_id"]): s for s in spans if s["name"].startswith("tool.")}
+    formal = {(s["trace_id"], s["span_id"]): s for s in spans if s["name"].startswith(("tool.", "execute_tool "))}
     assert len(formal) == len(expected) == 16
     assert all((e["trace_id"], e["span_id"]) in formal for e in expected)
     lines = [json.loads(line) for line in (work / "capture.jsonl").read_text().splitlines() if line.startswith("{")]
@@ -209,10 +213,10 @@ def run(args, mode, host_first=False):
         assert "outside-tool" not in json.dumps(payload), payload
         by_span.setdefault(key, []).append(payload)
         sources.add(payload["agentsight_correlation_source"])
-    if mode == "on":
+    if mode != "off":
         ready = [e for e in lines if e.get("target_state") == 3]
         assert ready and all(e["target_pid"] == app.pid for e in ready), ready
-        assert all(e["adaptation"] in (1, 2) for e in ready), ready
+        assert all(e["adaptation"] == 3 for e in ready), ready
         for e in expected:
             records = by_span.get((e["trace_id"], e["span_id"]), [])
             kinds = {r["event"] for r in records}

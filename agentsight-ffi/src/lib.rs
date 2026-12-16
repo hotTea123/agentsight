@@ -55,6 +55,8 @@ pub const AGENTSIGHT_TARGET_READY: u32 = 3;
 pub const AGENTSIGHT_TARGET_DEGRADED: u32 = 4;
 pub const AGENTSIGHT_ADAPT_SYMBOLS: u32 = 1;
 pub const AGENTSIGHT_ADAPT_BUILD_ID: u32 = 2;
+/// SDK supplies execution switches through the v2 marker.
+pub const AGENTSIGHT_ADAPT_MARKER: u32 = 3;
 /// User queue accounting; correlation-map failures are not fully measured.
 pub const AGENTSIGHT_STATS_USER_QUEUE: u32 = 1;
 /// Existing aggregation-map overflow counter, best effort (not total kernel loss).

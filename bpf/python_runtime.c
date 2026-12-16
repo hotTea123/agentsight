@@ -54,8 +54,9 @@ int as_inspect_elf(int fd, struct as_elf_info *info)
 	static const char *names[] = {
 		"task_step_impl", "_asyncio_Task___init__", "PyContext_CopyCurrent", "context_run",
 		"agentsight_tool_marker_abi_version", "agentsight_tool_context_bind", "agentsight_tool_context_unbind",
+		"agentsight_tool_context_switch",
 	};
-	GElf_Addr addresses[7] = {};
+	GElf_Addr addresses[sizeof(names) / sizeof(names[0])] = {};
 	Elf *elf = open_elf(fd);
 	GElf_Ehdr hdr;
 	Elf_Scn *scn = NULL;
@@ -124,7 +125,7 @@ int as_inspect_elf(int fd, struct as_elf_info *info)
 			}
 			if (GELF_ST_TYPE(sym.st_info) != STT_FUNC)
 				continue;
-			for (unsigned n = 0; n < 7; n++) {
+			for (unsigned n = 0; n < sizeof(names) / sizeof(names[0]); n++) {
 				if (strcmp(name, names[n]))
 					continue;
 				if ((info->symbols & (1U << n)) && addresses[n] != sym.st_value)

@@ -9,7 +9,7 @@
 
 AGENTSIGHT_MARKER_API uint32_t agentsight_tool_marker_abi_version(void)
 {
-	return 1;
+	return 2;
 }
 
 AGENTSIGHT_MARKER_API int agentsight_tool_context_bind(
@@ -31,5 +31,17 @@ AGENTSIGHT_MARKER_API int agentsight_tool_context_unbind(
 {
 	(void)task_id;
 	(void)span_id;
+	return 0;
+}
+
+/* v2: select an existing binding for the current execution slice. Zero clears it. */
+AGENTSIGHT_MARKER_API int agentsight_tool_context_switch(
+	uint64_t task_id, uint64_t bound_task_id,
+	const unsigned char *span_id, uint64_t source)
+{
+	(void)task_id;
+	(void)bound_task_id;
+	(void)span_id;
+	(void)source;
 	return 0;
 }

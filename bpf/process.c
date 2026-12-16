@@ -93,6 +93,7 @@ static struct env {
 	unsigned long long python_context_copy_offset;
 	unsigned long long python_context_run_offset;
 	unsigned python_symbol_mask;
+	bool marker_switches;
 	char cgroup_filter_path[256];
 	bool cgroup_filter_enabled;
 	bool cgroup_filter_children;
@@ -611,16 +612,19 @@ static void configure_optional_programs(struct process_bpf *skel)
 	SET_AUTOLOAD(trace_mmap, env.trace_mem);
 	SET_AUTOLOAD(trace_cow_fault, env.trace_cow);
 
-	SET_AUTOLOAD(python_task_step_enter, env.trace_python_async_context);
-	SET_AUTOLOAD(python_task_step_exit, env.trace_python_async_context);
-	SET_AUTOLOAD(python_task_init_enter, env.trace_python_async_context);
-	SET_AUTOLOAD(python_copy_context_enter, env.trace_python_async_context);
-	SET_AUTOLOAD(python_copy_context_exit, env.trace_python_async_context);
-	SET_AUTOLOAD(python_context_run_enter, env.trace_python_async_context);
-	SET_AUTOLOAD(python_context_run_exit, env.trace_python_async_context);
+	bool runtime_probes = env.trace_python_async_context && !env.marker_switches;
+	SET_AUTOLOAD(python_tool_context_switch, env.marker_switches);
+	SET_AUTOLOAD(python_task_step_enter, runtime_probes);
+	SET_AUTOLOAD(python_task_step_exit, runtime_probes);
+	SET_AUTOLOAD(python_task_init_enter, runtime_probes);
+	SET_AUTOLOAD(python_copy_context_enter, runtime_probes);
+	SET_AUTOLOAD(python_copy_context_exit, runtime_probes);
+	SET_AUTOLOAD(python_context_run_enter, runtime_probes);
+	SET_AUTOLOAD(python_context_run_exit, runtime_probes);
 	SET_AUTOLOAD(python_tool_context_bind, env.trace_python_async_context);
 	SET_AUTOLOAD(python_tool_context_unbind, env.trace_python_async_context);
 	if (env.trace_python_async_context) {
+		bpf_program__set_autoattach(skel->progs.python_tool_context_switch, false);
 		bpf_program__set_autoattach(skel->progs.python_task_step_enter, false);
 		bpf_program__set_autoattach(skel->progs.python_task_step_exit, false);
 		bpf_program__set_autoattach(skel->progs.python_task_init_enter, false);
@@ -662,6 +666,7 @@ static void configure_process_skel(struct process_bpf *skel, bool resolved_opens
 	skel->rodata->target_pidns_dev = env.pidns_dev;
 	skel->rodata->target_pidns_ino = env.pidns_ino;
 	skel->rodata->trace_python_async_context = env.trace_python_async_context;
+	skel->rodata->marker_switches = env.marker_switches;
 	skel->rodata->python_target_pid = env.pid > 0 ? env.pid : 0;
 	skel->rodata->enhancement_event_mask = env.enhancement_event_mask;
 }
@@ -686,27 +691,29 @@ static int attach_python_async_uprobes(struct process_bpf *skel)
 		} \
 	} while (0)
 
-	ATTACH_PYTHON_UPROBE(
-		python_task_step_enter, python_task_step_enter, false,
-		env.python_asyncio_path, env.python_task_step_offset, 1, "task_step_impl");
-	ATTACH_PYTHON_UPROBE(
-		python_task_step_exit, python_task_step_exit, true,
-		env.python_asyncio_path, env.python_task_step_offset, 1, "task_step_impl");
-	ATTACH_PYTHON_UPROBE(
-		python_task_init_enter, python_task_init_enter, false,
-		env.python_asyncio_path, env.python_task_init_offset, 2, "_asyncio_Task___init__");
-	ATTACH_PYTHON_UPROBE(
-		python_copy_context_enter, python_copy_context_enter, false,
-		env.python_runtime_path, env.python_context_copy_offset, 4, "PyContext_CopyCurrent");
-	ATTACH_PYTHON_UPROBE(
-		python_copy_context_exit, python_copy_context_exit, true,
-		env.python_runtime_path, env.python_context_copy_offset, 4, "PyContext_CopyCurrent");
-	ATTACH_PYTHON_UPROBE(
-		python_context_run_enter, python_context_run_enter, false,
-		env.python_runtime_path, env.python_context_run_offset, 8, "context_run");
-	ATTACH_PYTHON_UPROBE(
-		python_context_run_exit, python_context_run_exit, true,
-		env.python_runtime_path, env.python_context_run_offset, 8, "context_run");
+	if (!env.marker_switches) {
+		ATTACH_PYTHON_UPROBE(
+			python_task_step_enter, python_task_step_enter, false,
+			env.python_asyncio_path, env.python_task_step_offset, 1, "task_step_impl");
+		ATTACH_PYTHON_UPROBE(
+			python_task_step_exit, python_task_step_exit, true,
+			env.python_asyncio_path, env.python_task_step_offset, 1, "task_step_impl");
+		ATTACH_PYTHON_UPROBE(
+			python_task_init_enter, python_task_init_enter, false,
+			env.python_asyncio_path, env.python_task_init_offset, 2, "_asyncio_Task___init__");
+		ATTACH_PYTHON_UPROBE(
+			python_copy_context_enter, python_copy_context_enter, false,
+			env.python_runtime_path, env.python_context_copy_offset, 4, "PyContext_CopyCurrent");
+		ATTACH_PYTHON_UPROBE(
+			python_copy_context_exit, python_copy_context_exit, true,
+			env.python_runtime_path, env.python_context_copy_offset, 4, "PyContext_CopyCurrent");
+		ATTACH_PYTHON_UPROBE(
+			python_context_run_enter, python_context_run_enter, false,
+			env.python_runtime_path, env.python_context_run_offset, 8, "context_run");
+		ATTACH_PYTHON_UPROBE(
+			python_context_run_exit, python_context_run_exit, true,
+			env.python_runtime_path, env.python_context_run_offset, 8, "context_run");
+	}
 
 #undef ATTACH_PYTHON_UPROBE
 
@@ -734,6 +741,11 @@ static int attach_python_async_uprobes(struct process_bpf *skel)
 		python_tool_context_unbind,
 		python_tool_context_unbind,
 		"agentsight_tool_context_unbind");
+
+	if (env.marker_switches) {
+		ATTACH_MARKER_UPROBE(python_tool_context_switch, python_tool_context_switch,
+				     "agentsight_tool_context_switch");
+	}
 
 #undef ATTACH_MARKER_UPROBE
 	return 0;
@@ -1573,14 +1585,19 @@ int as_core_open(const struct as_core_config *cfg, as_core_output_fn output, voi
 	static bool memlock_configured;
 	if (!cfg || !output || active_skel)
 		return -EINVAL;
-	if (!cfg->marker_path || !cfg->asyncio_path || !cfg->python_path ||
-	    cfg->pid <= 0 || (cfg->symbol_mask & ~15U) ||
-	    (!(cfg->symbol_mask & 1) && !cfg->task_step_offset) ||
-	    (!(cfg->symbol_mask & 2) && !cfg->task_init_offset) ||
-	    (!(cfg->symbol_mask & 4) && !cfg->context_copy_offset) ||
-	    (!(cfg->symbol_mask & 8) && !cfg->context_run_offset))
+	/* v2 markers supply scheduling boundaries. A partial path pair is invalid. */
+	bool marker_switches = !cfg->asyncio_path && !cfg->python_path;
+	if (!cfg->marker_path || cfg->pid <= 0 || (cfg->symbol_mask & ~15U))
+		return -EINVAL;
+	if (!marker_switches &&
+	    (!cfg->asyncio_path || !cfg->python_path ||
+	     (!(cfg->symbol_mask & 1) && !cfg->task_step_offset) ||
+	     (!(cfg->symbol_mask & 2) && !cfg->task_init_offset) ||
+	     (!(cfg->symbol_mask & 4) && !cfg->context_copy_offset) ||
+	     (!(cfg->symbol_mask & 8) && !cfg->context_run_offset)))
 		return -EINVAL;
 	memset(&env, 0, sizeof(env));
+	env.marker_switches = marker_switches;
 	as_procfs_root = cfg->procfs_root ? cfg->procfs_root : "/proc";
 	as_output_set_sink(output, context);
 	/* libbpf is statically linked with hidden symbols, not the host's instance.
@@ -1605,8 +1622,10 @@ int as_core_open(const struct as_core_config *cfg, as_core_output_fn output, voi
 	strcpy(env.field, value); \
 } while (0)
 	COPY_CORE_PATH(python_marker_library, cfg->marker_path);
-	COPY_CORE_PATH(python_asyncio_path, cfg->asyncio_path);
-	COPY_CORE_PATH(python_runtime_path, cfg->python_path);
+	if (!marker_switches) {
+		COPY_CORE_PATH(python_asyncio_path, cfg->asyncio_path);
+		COPY_CORE_PATH(python_runtime_path, cfg->python_path);
+	}
 #undef COPY_CORE_PATH
 	env.seed_pids[0] = (struct seed_pid){ .pid = env.pid };
 	env.seed_count = 1;

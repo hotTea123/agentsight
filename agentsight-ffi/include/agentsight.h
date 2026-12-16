@@ -81,6 +81,11 @@
 #define AGENTSIGHT_ADAPT_BUILD_ID 2
 
 /**
+ * SDK supplies execution switches through the v2 marker.
+ */
+#define AGENTSIGHT_ADAPT_MARKER 3
+
+/**
  * User queue accounting; correlation-map failures are not fully measured.
  */
 #define AGENTSIGHT_STATS_USER_QUEUE 1

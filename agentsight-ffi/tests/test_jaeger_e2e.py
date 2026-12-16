@@ -65,10 +65,17 @@ async def worker(args):
         sync_agent_observability, open_agent_run_span, close_agent_run_span, shutdown_agent_observability)
     import openjiuwen.extensions.observability.callback_handler as callback
 
-    init_observability(ObservabilityConfig(service_name=args.service, backend="otlp",
-        exporter="otlp_http", endpoint=args.endpoint,
-        agentsight_tool_enhancement_enabled=args.mode != "off",
-        agentsight_marker_library=str(args.marker)))
+    processors = ()
+    if args.mode != "off":
+        from agentarts_instrumentation.openjiuwen.agentsight import AgentSightSpanProcessor
+        processor = AgentSightSpanProcessor(str(args.marker))
+        assert processor.available, "AgentSight marker ABI 2 or SDK hooks unavailable"
+        processors = (processor,)
+    init_observability(
+        ObservabilityConfig(service_name=args.service, backend="otlp",
+                            exporter="otlp_http", endpoint=args.endpoint),
+        additional_span_processors=processors,
+    )
     sync_agent_observability()
     save(args.workdir / "initialized.json", {"pid":os.getpid(), "python":sys.version,
         "callback":callback.__file__, "tool_module":sys.modules[LocalFunction.__module__].__file__})
@@ -378,40 +385,37 @@ async def worker(args):
 
                     delayed_tasks = []
                     delayed_contexts = []
-                    def recurse(depth, expected=None):
-                        evidence(f"context-depth-{depth}", depth >= 3, expected)
+                    async def recurse(depth):
+                        # SDK selectors follow the scheduled Context, including
+                        # explicit empty contexts, without a native stack limit.
+                        evidence(f"context-depth-{depth}", depth % 2 == 0, c)
                         if depth == 0:
-                            delayed_contexts.append((contextvars.copy_context(), expected))
-                            async def delayed(saved=expected):
-                                evidence("context-delayed-task", False, saved)
-                            delayed_tasks.append(asyncio.create_task(delayed()))
+                            delayed_contexts.append(contextvars.Context())
+                            async def delayed():
+                                evidence("context-delayed-task", False, c)
+                            delayed_tasks.append(asyncio.create_task(delayed(), context=contextvars.Context()))
                             raise RuntimeError("context unwind")
-                        if depth % 2:
-                            ctx = contextvars.copy_context()
-                            next_expected = expected
-                        else:
-                            ctx = contextvars.Context()
-                            next_expected = c
-                        return ctx.run(recurse, depth - 1, next_expected)
+                        ctx = contextvars.Context() if depth % 2 == 0 else original.copy()
+                        await asyncio.create_task(recurse(depth - 1), context=ctx)
+                    original = contextvars.copy_context()
                     try:
-                        recurse(10)
+                        await recurse(10)
                     except RuntimeError as error:
                         assert str(error) == "context unwind"
                     await asyncio.gather(*delayed_tasks)
-                    for ctx, expected in delayed_contexts:
-                        ctx.run(evidence, "context-delayed-run", False, expected)
+                    for ctx in delayed_contexts:
+                        await loop.run_in_executor(None, ctx.run, evidence, "context-delayed-run", False, c)
                     evidence("context-restored")
                     return 1
 
                 if case == "copy-overflow-cross":
                     evidence("copy-overflow-before")
                     copied = [contextvars.copy_context() for _ in range(9000)]
-                    failed_context = contextvars.copy_context()
-                    copied.append(failed_context)
-                    async def run_failed_context():
-                        failed_context.run(evidence, "copy-overflow-cross-task", False, c)
-                    await asyncio.create_task(run_failed_context())
-                    evidence("copy-overflow-after", False)
+                    copied.append(contextvars.copy_context())
+                    async def run_copied_context():
+                        evidence("copy-overflow-cross-task", True, c)
+                    await asyncio.create_task(run_copied_context(), context=copied[-1])
+                    evidence("copy-overflow-after")
                     assert len(copied) == 9001
                     return 1
 
@@ -421,7 +425,7 @@ async def worker(args):
                     poisoned_span = None
                     async def nested(depth):
                         current = context()
-                        evidence(f"tool-depth-{depth}-before", depth <= 8)
+                        evidence(f"tool-depth-{depth}-before")
                         nonlocal poisoned_span
                         if depth == 9:
                             poisoned_span = get_current_tool_span()
@@ -439,10 +443,9 @@ async def worker(args):
                             delayed_tasks.append(asyncio.create_task(delayed()))
                             child_path = path / "tool-delayed-process"
                             subprocess.run(["/bin/sh", "-c", 'printf x > "$1"', "sh", str(child_path)], check=True)
-                            operations.append(dict(kind="EXEC", path="/bin/sh", errno=0,
-                                                   expect_evidence=False, **current))
+                            operations.append(dict(kind="EXEC", path="/bin/sh", errno=0, **current))
                             operations.append(dict(kind="FILE_WRITE", path=str(child_path), errno=0,
-                                                   expect_evidence=False, **current))
+                                                   bytes=1, **current))
                             if case == "tool-overflow-poison":
                                 marker = ctypes.CDLL(str(args.marker))
                                 marker.agentsight_tool_context_unbind.argtypes = [
@@ -453,8 +456,10 @@ async def worker(args):
                         if depth == 8:
                             await asyncio.gather(*delayed_tasks)
                             for ctx in delayed_contexts:
-                                ctx.run(evidence, "tool-delayed-context", False)
-                        allowed = depth <= 8 and case != "tool-overflow-poison"
+                                await asyncio.get_running_loop().run_in_executor(
+                                    None, ctx.run, evidence, "tool-delayed-context", False, current)
+                        # Exact unbind at depth 9 must not invalidate siblings or ancestors.
+                        allowed = not (depth == 9 and case == "tool-overflow-poison")
                         evidence(f"tool-depth-{depth}-after", allowed)
                         return 1
                     result = await nested(1)
@@ -548,9 +553,15 @@ def check_probes(args, pid, mask, case):
         "trace_renameat":bool(mask&4),"trace_unlinkat":bool(mask&(16|64)),
         "trace_mkdirat":bool(mask&32),"trace_ftruncate":bool(mask&128),
         "handle_exec":True,"handle_exit":True,"python_tool_context_bind":True,
+        "python_tool_context_unbind":True,"python_tool_context_switch":True,
+        "python_task_step_enter":False,"python_task_step_exit":False,"python_task_init_enter":False,
+        "python_copy_context_enter":False,"python_copy_context_exit":False,
+        "python_context_run_enter":False,"python_context_run_exit":False,
     }
     for name,enabled in groups.items():
         assert (name in names or name[:15] in names)==enabled,(case,name,enabled,sorted(names))
+    marker_ids = {p["id"] for p in info if p["name"].startswith("python_tool_con")}
+    assert len(marker_ids) == 3, (case, "expected bind, unbind and switch", marker_ids)
     assert links,"no attached BPF links owned by host"
     result=dict(checked=True,mask=mask,programs=info,link_ids=sorted(links))
     save(args.workdir/(case+"-probes.json"),result)
@@ -675,7 +686,7 @@ def verify(args, expected, events, mask, enabled=True):
     by_id={s["spanID"]:s for s in spans}
     for t in expected["tools"]:
         s=by_id[t["parent_span_id"]]
-        assert s["operationName"].startswith("tool.")
+        assert s["operationName"].startswith(("tool.", "execute_tool "))
         assert any(r["spanID"]==expected["root_span_id"] for r in s["references"])
     for event in rows:
         s=by_id[event["span_id"]]
@@ -704,11 +715,10 @@ def run(args):
     (args.workdir/"config").mkdir()
     save(args.workdir/"config/config.yaml", {
         "agent_observability":{"enabled":True,"service_name":args.service,
-            "exporter":"otlp_http","endpoint":args.endpoint,
-            "agentsight_tool_enhancement_enabled":args.mode!="off",
-            "agentsight_marker_library":str(args.marker)},
+            "exporter":"otlp_http","endpoint":args.endpoint},
         "react":{"evolution":{"skill_evolution":False}}})
     environment=os.environ | {"JIUWENSWARM_DATA_DIR":str(args.workdir),
+        "agentsight_tool_enhancement_enabled":"false", "agentarts_agentops_otel_agent_apm_enable":"off",
         "JIUWENSWARM_CONFIG_DIR":str(args.workdir/"config"),"PYTHONDONTWRITEBYTECODE":"1"}
     log=args.workdir/"host.jsonl"
     host_log=log.open("w"); app_log=(args.workdir/"worker.log").open("w")
@@ -788,8 +798,7 @@ def run(args):
         final=records(log)[-1]; assert final["record"]=="stats",final
         for key in ("kernel_ring_dropped","aggregate_overflow","invalid","backend_errors","export_failed","export_dropped"):
             assert final[key]==0,(key,final)
-        if any(case in ("identity-openat", "fd-lifecycle", "context-cross", "tool-overflow",
-                        "tool-overflow-poison", "copy-overflow-cross") for case, _, _ in cases):
+        if any(case in ("identity-openat", "fd-lifecycle") for case, _, _ in cases):
             assert final["evidence_dropped"] >= 1, final
         elif args.app_first and args.quick and args.mode != "off":
             # quick app-first/all has one Popen. Its parent-side anonymous errpipe

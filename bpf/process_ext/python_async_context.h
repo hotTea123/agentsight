@@ -64,6 +64,36 @@ struct {
 	__type(value, struct python_current_task);
 } python_current_tasks SEC(".maps");
 
+/* The SDK publishes only a selector. Bind/unbind own the trace context,
+ * so a copied context cannot keep a completed tool alive in another thread. */
+/* All bytes participate in a BPF hash key, including tail padding. */
+struct marker_binding_key {
+	u64 owner;
+	u32 tgid;
+	u32 reserved;
+	unsigned char span_id[SPAN_ID_SIZE];
+};
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, MAX_PYTHON_TASKS);
+	__type(key, struct marker_binding_key);
+	__type(value, struct tool_span_context);
+} marker_bindings SEC(".maps");
+
+struct marker_execution {
+	u64 task_id;
+	u64 bound_task_id;
+	unsigned char span_id[SPAN_ID_SIZE];
+	u8 source;
+	u8 reserved[7];
+};
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, MAX_PYTHON_TASKS);
+	__type(key, u64);
+	__type(value, struct marker_execution);
+} marker_executions SEC(".maps");
+
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, MAX_PYTHON_TASKS);
@@ -187,6 +217,24 @@ static __always_inline int current_python_span(
 		return 0;
 	u64 pid_tgid = bpf_get_current_pid_tgid();
 	u32 tgid = pid_tgid >> 32;
+	if (marker_switches) {
+		struct marker_execution *execution = bpf_map_lookup_elem(&marker_executions, &pid_tgid);
+		if (!execution)
+			goto process_fallback;
+		struct marker_binding_key key = {
+			.owner = execution->bound_task_id,
+			.tgid = tgid,
+		};
+		__builtin_memcpy(key.span_id, execution->span_id, SPAN_ID_SIZE);
+		struct tool_span_context *selected = bpf_map_lookup_elem(&marker_bindings, &key);
+		if (!selected)
+			return -1;
+		*task_id = execution->task_id;
+		*bound_task_id = execution->bound_task_id;
+		*source = execution->source;
+		*context = *selected;
+		return 1;
+	}
 	if (bpf_map_lookup_elem(&python_context_poisoned, &pid_tgid))
 		return -1;
 	u32 *context_active = bpf_map_lookup_elem(&python_context_active, &pid_tgid);
@@ -216,6 +264,7 @@ static __always_inline int current_python_span(
 			return resolved;
 	}
 
+process_fallback:
 	if (bpf_map_lookup_elem(&python_process_suppressed, &tgid))
 		return -1;
 	struct tool_span_context *process_context =
@@ -312,6 +361,15 @@ int BPF_UPROBE(
 	    bpf_probe_read_user(context.span_id, SPAN_ID_SIZE, span_id) < 0)
 		return 0;
 
+	if (marker_switches) {
+		struct marker_binding_key binding = { .owner = task_id, .tgid = key.tgid };
+		__builtin_memcpy(binding.span_id, context.span_id, SPAN_ID_SIZE);
+		if (bpf_map_update_elem(&marker_bindings, &binding, &context, BPF_NOEXIST)) {
+			count_python_association_drop();
+			python_context_disable_target();
+		}
+		return 0;
+	}
 	struct tool_span_stack updated = {};
 	struct tool_span_stack *existing =
 		bpf_map_lookup_elem(&python_task_spans, &key);
@@ -344,6 +402,17 @@ int BPF_UPROBE(
 		.tgid = pid_tgid >> 32,
 		.task_id = task_id,
 	};
+	if (marker_switches) {
+		struct marker_binding_key binding = { .owner = task_id, .tgid = key.tgid };
+		int rc = bpf_probe_read_user(binding.span_id, SPAN_ID_SIZE, span_id);
+		if (!rc)
+			rc = bpf_map_delete_elem(&marker_bindings, &binding);
+		if (rc && rc != -2) {
+			count_python_association_drop();
+			python_context_disable_target();
+		}
+		return 0;
+	}
 	struct tool_span_stack *existing =
 		bpf_map_lookup_elem(&python_task_spans, &key);
 	if (!existing || existing->depth > MAX_TOOL_BINDING_DEPTH)
@@ -368,6 +437,29 @@ int BPF_UPROBE(
 		count_python_association_drop();
 		python_context_disable_target();
 	}
+	return 0;
+}
+
+SEC("uprobe")
+int BPF_UPROBE(python_tool_context_switch, u64 task_id, u64 bound_task_id,
+	       const unsigned char *span_id, u64 source)
+{
+	u64 tid = bpf_get_current_pid_tgid();
+	struct marker_execution next = {
+		.task_id = task_id,
+		.bound_task_id = bound_task_id,
+		.source = (u8)source,
+	};
+	if (task_id && bound_task_id && span_id &&
+	    source >= ASYNC_CORRELATION_TASK && source <= ASYNC_CORRELATION_PY_CONTEXT &&
+	    !bpf_probe_read_user(next.span_id, SPAN_ID_SIZE, span_id)) {
+		if (!bpf_map_update_elem(&marker_executions, &tid, &next, BPF_ANY))
+			return 0;
+		count_python_association_drop();
+	}
+	int err = bpf_map_delete_elem(&marker_executions, &tid);
+	if (err && err != -2)
+		python_context_disable_target();
 	return 0;
 }
 
@@ -533,6 +625,7 @@ static __always_inline void python_context_reset_tid(u64 pid_tgid)
 		failed = true; \
 } while (0)
 	RESET_PYTHON_TID_MAP(python_current_tasks);
+	RESET_PYTHON_TID_MAP(marker_executions);
 	RESET_PYTHON_TID_MAP(python_copy_context_sources);
 	RESET_PYTHON_TID_MAP(python_context_run_previous);
 	RESET_PYTHON_TID_MAP(python_context_suppressed);

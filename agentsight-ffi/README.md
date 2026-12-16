@@ -16,8 +16,8 @@
 eventfd、错误和统计；直接调用现有 C/libbpf 采集核心。**不启动 AgentSight 或
 `bpf/process` 子进程，不包含 Tokio、数据库、LLM 解析和 OTLP 上报。**
 
-业务进程仍加载独立的 `libagentsight_tool_marker.so`，由正式侵入式插桩调用
-bind/unbind。采集库不能代替 marker，不能自行生成或猜测工具上下文。
+业务进程仍加载独立的 `libagentsight_tool_marker.so`，由 AgentArts SDK 复用正式 Jiuwen 工具 span，
+同步调用 bind、switch 和 unbind。采集库不能代替 marker，不能自行生成或猜测工具上下文。
 
 ## 增强功能的维护范围
 
@@ -27,7 +27,7 @@ ICAgent 等宿主完成。本分支不再保留独立 collector 的增强参数�
 上游原有的独立采集、分析和 OTLP 功能保留，但不作为本动态库增强链路的一部分。
 
 `bpf/process.c`、关联字段 JSON 序列化和进程内输出适配器仍由动态库使用，
-不能作为独立模式代码一并删除。本版公共库 ABI v4、事件 schema v3，业务 marker ABI v1不变。
+不能作为独立模式代码一并删除。本版公共库 ABI v4、事件 schema v3，业务 marker 升级到 ABI v2。
 read/write保留聚合：时间条使用首次入口至末次返回的覆盖时长；属性分别输出
 `agentsight.elapsed_time_with_gaps_ns`（含调用间隔）与`agentsight.syscall_time_sum_ns`
 （逐次调用耗时之和，不含调用间隔）。ICAgent需同步适配schema 3，不是仅替换库。
@@ -37,7 +37,7 @@ read/write保留聚合：时间条使用首次入口至末次返回的覆盖时�
 
 - `lib/libagentsight.so`：ICAgent 进程加载的采集库。
 - `include/agentsight.h`：cbindgen 0.29.2 从真实 Rust 声明生成；不要手改。
-- `lib/libagentsight_tool_marker.so`：供业务进程使用的 ABI v1 marker。
+- `lib/libagentsight_tool_marker.so`：供业务进程内新版 AgentArts SDK 使用的 ABI v2 marker。
 - `examples/go/main.go`：Go/cgo 示例；`tests/capture.c`：C 拉取式消费示例。
 
 当前产物为 Linux ARM64；amd64 要在对应架构的构建环境重新构建和验证，不能复用
@@ -110,7 +110,7 @@ free 会先 stop 并丢弃尚未取出的队列数据；已取出的事件独立
 ## ABI v4 JSON配置与自动发现
 
 本版移除公开`AgentsightConfig`，`agentsight_set_config`只接受JSON文件绝对路径。
-**必须先确认库和配套头文件均为ABI v4并重新编译宿主**；不要尝试旧struct指针调用，业务marker ABI仍是v1。
+**必须先确认库和配套头文件均为ABI v4并重新编译宿主**；不要尝试旧struct指针调用。
 不再由ICAgent提供PID、Python路径、marker路径、四个偏移、struct_size/abi_version/event_mask。
 
 JSON顶层只允许`events`、`queue_capacity`、`max_queue_bytes`、`discovery_interval_ms`、`procfs_root`。
@@ -127,22 +127,29 @@ JSON顶层只允许`events`、`queue_capacity`、`max_queue_bytes`、`discovery_
 完整字段定义和9个精确事件名称见[动态库接口说明](docs/01-动态库接口说明.md)。选择仍控制BPF源头，
 保留必要的FD/关联辅助探针；更新仍需stop、drain、set_config、start。
 
-库扫描进程实际映射的 `libagentsight_tool_marker.so` 并检查三个约定符号，选择唯一
+库扫描进程实际映射的 `libagentsight_tool_marker.so` 并检查 marker 符号，选择唯一
 独立业务根进程。fork 后继承 marker 的已观察子进程不成为新根；多个独立候选则
 明确降级，不按名字/时间猜选。文件通过 `map_files` 固定到实际映射；无该权限时
 回退 `/proc/PID/root`，仍必须核对设备号和 inode，无法确认就不挂载。
 
-Python 适配读取实际加载的 `_asyncio`、Python 可执行文件或 `libpython` ELF，
-不运行目标 Python，不加载目标代码进入 ICAgent：
+新版接入将 AgentArts SDK、marker ABI v2 与采集库配套升级。业务端在创建工具前启用
+Jiuwen 观测和 AgentArts 注入，设置以下环境变量。ICAgent 的 JSON 配置和 C 接口保持不变。
 
-1. CPython 3.11 探针模型且四个函数符号齐全：libbpf 按符号解析文件偏移。
-2. 符号缺失：仅命中经过验证的 **Python + _asyncio 双 Build ID** 才使用内置偏移。
-3. 其他版本、未知剥离构建或架构不匹配：`DEGRADED`，不猜偏移，不阻止 Jiuwen。
+```sh
+export agentsight_tool_enhancement_enabled=true
+export agentsight_marker_library=/opt/agentsight/lib/libagentsight_tool_marker.so
+```
 
-目前真实采集验证为 CPython 3.11.2 ARM64；完整符号路径有 ELF/规则测试，但没有
-覆盖所有 3.11 构建，不能承诺任意 Python 升级自动兼容。新增小版本探针模型或
-未知剥离构建仍需库内适配与验证，ICAgent 接口无需再次提供偏移。
+- **MARKER=3**。采集库发现 `agentsight_tool_context_switch` 后，只挂载 marker 上的
+  bind、switch、unbind 以及所需的系统调用等探针。SDK 在标准 asyncio 的调度边界
+  选择当前工具，eBPF 按所属进程、原 Task 和 span ID 精确查找绑定。
+  该路径不需要 `_asyncio`、`libpython` 私有符号或 Build ID。
+- **旧 marker ABI v1**。兼容原来的 CPython 3.11 四符号解析（SYMBOLS=1）及双
+  Build ID 匹配（BUILD_ID=2）。未知构建仍降级。旧插桩只会调用 bind/unbind，
+  不能和新版 marker 混用，否则即使 READY 也可能没有事件。
 
+新路径仍需按 Python 版本验证 SDK 调度钩子。详见[适配边界](docs/03-当前版本功能与边界.md)。
+采集库不在 ICAgent 进程内执行目标 Python 或加载目标动态库。
 
 `target_state` 为 IDLE / WAITING / ATTACHING / READY / DEGRADED。
 RUNNING 只表示发现线程工作，不代表已经增强。库持续扫描、重试，进程退出或
@@ -189,7 +196,7 @@ get_stats 还返回目标状态/PID/启动代次、适配方式、扫描错误�
 尽力统计；**尚不覆盖全部 Task/context map 满、读取失败或关联失效**，
 不能把全部已提供计数为零理解成“没有任何证据缺口”。
 
-继续继承当前穿刺的 CPython 版本、Task/PyContext/PID 复用、固定 map 容量/链深、
+仍需考虑调度模型、标识复用、固定 map 容量、
 后台任务、远程 MCP 等限制。本次没有增加通用生产化兼容性、脱敏或租户鉴权机制。
 既有自动发现停止路径曾偶发超过测试10秒期限，后续成功不能排除间歇延迟；本任务不修复该风险，
 不承诺stop硬时限，宿主应在可等待的生命周期线程执行停止并保持handle/库有效。
@@ -203,7 +210,7 @@ get_stats 还返回目标状态/PID/启动代次、适配方式、扫描错误�
 callback 和真实 BPF 检查 ID、四种关联来源、异常、重启及关闭增强对照，不访问 Jaeger。
 
 `tests/test_discovery.py` 验证延迟加载、同 PID exec、fork/已观察孤儿排除、进程重启
-和多根歧义。未知 stripped ELF 对照使用修改 Build ID 的独立测试副本，不修改系统 Python。
+和多根歧义。新版 marker 的发现不要求加载 asyncio。可用独立 ELF 副本验证改变 Build ID 后仍能采集。
 
 Go示例在交付目录中可执行`GO111MODULE=off go run ./examples/go`，无参数只验证ABI/生命周期；
 真实采集使用`-capture -seconds 30 -config examples/go/config.json`，最小选择可换成`config-open-write.json`。
