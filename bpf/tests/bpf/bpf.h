@@ -13,11 +13,21 @@
 #define LIBBPF_API
 #endif
 
+#ifdef TEST_CORRELATED_BATCH
+int bpf_map_get_next_key(int fd, const void *key, void *next_key);
+int bpf_map_lookup_and_delete_elem(int fd, const void *key, void *value);
+#else
+static inline int bpf_map_lookup_and_delete_elem(int fd, const void *key, void *value)
+{
+	(void)fd; (void)key; (void)value;
+	return -1;
+}
 static inline int bpf_map_get_next_key(int fd, const void *key, void *next_key)
 {
 	(void)fd; (void)key; (void)next_key;
 	return -1;
 }
+#endif
 static inline int bpf_map_lookup_elem(int fd, const void *key, void *value)
 {
 	(void)fd; (void)key; (void)value;

@@ -527,6 +527,11 @@ static void configure_optional_programs(struct process_bpf *skel)
 	bool truncation = env.trace_fs && (!enhanced || (selected & AS_SELECT_TRUNCATE));
 	bool writing = env.trace_fs && (!enhanced || (selected & AS_SELECT_WRITE));
 	bool reading = enhanced && (selected & AS_SELECT_READ);
+	bool exec = enhanced && (selected & AS_SELECT_EXEC);
+	SET_AUTOLOAD(execve_enter, exec);
+	SET_AUTOLOAD(execve_exit, exec);
+	SET_AUTOLOAD(execveat_enter, exec);
+	SET_AUTOLOAD(execveat_exit, exec);
 #if defined(__aarch64__)
 	/* arm64 exposes the *at variants, but not these legacy tracepoints. */
 	SET_AUTOLOAD(trace_open, false);
@@ -1076,7 +1081,7 @@ static void flush_pid_file_opens(pid_t pid, uint64_t timestamp_ns)
 
 static void print_exec_event(const struct event *e)
 {
-	if (env.trace_python_async_context && !(env.enhancement_event_mask & AS_SELECT_EXEC))
+	if (env.trace_python_async_context)
 		return; /* Control records still maintain the process tracker. */
 	char comm_esc[TASK_COMM_LEN * 2 + 1];
 	char filename_esc[MAX_FILENAME_LEN * 2 + 1];
@@ -1181,6 +1186,18 @@ static int seed_initial_pids(struct pid_tracker *tracker)
 
 static int handle_event(void *ctx, void *data, size_t data_sz)
 {
+	if (data && data_sz == sizeof(struct tool_flush) &&
+	    ((const struct tool_flush *)data)->type == EVENT_TYPE_TOOL_FLUSH) {
+		const struct tool_flush *notice = data;
+		if (g_correlated_file_agg_map_fd >= 0)
+			flush_matching_file_aggregates(g_correlated_file_agg_map_fd, 0, 0, &notice->context);
+		return 0;
+	}
+	if (data && data_sz == sizeof(struct span_exec) &&
+	    ((const struct span_exec *)data)->type == EVENT_TYPE_SPAN_EXEC) {
+		print_span_exec_json(data);
+		return 0;
+	}
 	if (!data || data_sz < sizeof(struct event)) {
 		if (as_output_sink)
 			as_output_sink(as_output_context, 2, "short BPF event", 15);
@@ -1198,6 +1215,12 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 				// Remove from tracker regardless
 				pid_tracker_remove(tracker, e->pid);
 				remove_tracked_pid_from_bpf(e->pid);
+
+				/* A fork-only child may never have entered the PID tracker. */
+				if (env.trace_python_async_context && g_correlated_file_agg_map_fd >= 0 &&
+				    (env.enhancement_event_mask & (AS_SELECT_READ | AS_SELECT_WRITE)))
+					flush_matching_file_aggregates(g_correlated_file_agg_map_fd,
+								       e->pid, e->process_start_ns, NULL);
 
 				// Only report if tracked (or if in ALL/PROC mode)
 				if (!is_tracked && tracker->filter_mode == FILTER_MODE_FILTER) {
@@ -1229,10 +1252,6 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 			flush_pid_file_opens(e->pid, e->timestamp_ns);
 			if (g_agg_map_fd >= 0)
 				flush_pid_from_agg_map(g_agg_map_fd, e->pid);
-			if (g_correlated_file_agg_map_fd >= 0)
-				flush_pid_from_correlated_file_agg_map(
-					g_correlated_file_agg_map_fd,
-					e->pid);
 		} else {
 			bool should_track = should_track_event_process(tracker, e->comm, e->pid, e->ppid);
 
@@ -1497,7 +1516,7 @@ static int core_load(void)
 	core_last_flush = core_last_cgroup_refresh = core_last_heartbeat = 0;
 	struct timespec heartbeat_start;
 	if (clock_gettime(CLOCK_MONOTONIC, &heartbeat_start) == 0)
-		core_last_heartbeat = (uint64_t)heartbeat_start.tv_sec;
+		core_last_flush = core_last_heartbeat = (uint64_t)heartbeat_start.tv_sec;
 	print_clock_sync_anchor("start");
 	if (env.heartbeat_seconds)
 		print_probe_liveness("start");

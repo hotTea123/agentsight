@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <time.h>
 
 static void check(AgentsightHandle *h, int rc)
 {
@@ -25,10 +26,13 @@ static void drain(AgentsightHandle *h)
         int count = agentsight_poll_events(h, events, 16);
         check(h, count);
         if (!count) break;
+        struct timespec received;
+        assert(clock_gettime(CLOCK_MONOTONIC, &received) == 0);
         for (int i = 0; i < count; ++i) {
             const AgentsightEvent *e = events[i];
-            printf("{\"schema_version\":%u,\"event_type\":%u,\"wall_time_ns\":%llu,\"timestamp_ns\":%llu,\"trace_id\":\"",
-                   e->schema_version, e->event_type, (unsigned long long)e->wall_time_ns, (unsigned long long)e->timestamp_ns);
+            printf("{\"schema_version\":%u,\"event_type\":%u,\"wall_time_ns\":%llu,\"timestamp_ns\":%llu,\"duration_ns\":%llu,\"received_ns\":%llu,\"trace_id\":\"",
+                   e->schema_version, e->event_type, (unsigned long long)e->wall_time_ns, (unsigned long long)e->timestamp_ns,
+                   (unsigned long long)e->duration_ns, received.tv_sec * 1000000000ULL + received.tv_nsec);
             for (unsigned j = 0; j < 16; j++) printf("%02x", e->trace_id[j]);
             printf("\",\"parent_span_id\":\"");
             for (unsigned j = 0; j < 8; j++) printf("%02x", e->parent_span_id[j]);
@@ -101,11 +105,12 @@ int main(int argc, char **argv)
     }
     AgentsightStats stats;
     check(h, agentsight_get_stats(h, &stats, sizeof(stats)));
-    printf("{\"stats\":{\"received\":%llu,\"enqueued\":%llu,\"delivered\":%llu,\"dropped\":%llu,\"invalid\":%llu,\"backend_errors\":%llu,\"kernel_ring_dropped\":%llu}}\n",
+    printf("{\"stats\":{\"received\":%llu,\"enqueued\":%llu,\"delivered\":%llu,\"dropped\":%llu,\"invalid\":%llu,\"backend_errors\":%llu,\"kernel_ring_dropped\":%llu,\"output_dropped\":%llu,\"aggregate_overflow\":%llu}}\n",
            (unsigned long long)stats.received_records, (unsigned long long)stats.enqueued_events,
            (unsigned long long)stats.delivered_events, (unsigned long long)stats.queue_dropped_events,
            (unsigned long long)stats.invalid_records, (unsigned long long)stats.backend_errors,
-           (unsigned long long)stats.kernel_ring_dropped);
+           (unsigned long long)stats.kernel_ring_dropped, (unsigned long long)stats.output_dropped_records,
+           (unsigned long long)stats.aggregate_overflow);
     check(h, agentsight_free(h));
     return 0;
 }

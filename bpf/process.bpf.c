@@ -73,6 +73,7 @@ const volatile unsigned long long min_duration_ns = 0;
 #include "process_ext/bpf_common.h"
 #include "process_ext/python_async_context.h"
 #include "process_ext/bpf_span_file.h"
+#include "process_ext/bpf_span_exec.h"
 #include "process_ext/bpf_file_descriptors.h"
 
 /* Bash readline uretprobe handler */
@@ -125,6 +126,8 @@ int handle_exec(struct trace_event_raw_sched_process_exec *ctx)
 	struct event *e;
 	pid_t pid;
 	u64 ts;
+	if (trace_python_async_context && (enhancement_event_mask & AS_SELECT_EXEC))
+		commit_span_exec(bpf_get_current_pid_tgid() >> 32, ctx->old_pid);
 	invalidate_python_target(bpf_get_current_pid_tgid() >> 32);
 
 	if (!is_scope_tracked())
@@ -161,7 +164,7 @@ int handle_exec(struct trace_event_raw_sched_process_exec *ctx)
 	bpf_get_current_comm(&e->comm, sizeof(e->comm));
 
 	fname_off = ctx->__data_loc_filename & 0xFFFF;
-	if (trace_python_async_context && !(enhancement_event_mask & AS_SELECT_EXEC)) {
+	if (trace_python_async_context) { /* Tracker control only, no duplicate EXEC. */
 		e->filename[0] = '\0';
 		e->full_command[0] = '\0';
 		e->exit_code = 0;
@@ -231,13 +234,25 @@ int handle_exit(struct trace_event_raw_sched_process_template* ctx)
 	id = bpf_get_current_pid_tgid();
 	pid = id >> 32;
 	tid = (u32)id;
+	bool process_exit = pid == tid;
+	if (trace_python_async_context) {
+		/* The group leader can exit before other threads or be replaced
+		 * by de_thread during a non-leader exec. */
+		task = (struct task_struct *)bpf_get_current_task();
+		process_exit = BPF_CORE_READ(task, signal, live.counter) == 0;
+		if (enhancement_event_mask & AS_SELECT_EXEC) {
+			bpf_map_delete_elem(&pending_execs, &tid);
+			if (process_exit)
+				finish_running_exec(pid, bpf_ktime_get_ns());
+		}
+	}
 	bool had_context = trace_python_async_context &&
 		bpf_map_lookup_elem(&python_process_spans, &pid) != NULL;
 	if (trace_python_async_context) {
 		python_context_reset_tid(id);
 		bpf_map_delete_elem(&pending_file_opens, &id);
 		bpf_map_delete_elem(&write_ctx_map, &id);
-		if (pid == tid) {
+		if (process_exit) {
 			invalidate_python_target(pid);
 			bpf_map_delete_elem(&python_process_spans, &pid);
 			bpf_map_delete_elem(&python_process_suppressed, &pid);
@@ -256,7 +271,7 @@ int handle_exit(struct trace_event_raw_sched_process_template* ctx)
 	bpf_map_delete_elem(&pending_file_events, &id);
 
 	/* ignore thread exits */
-	if (pid != tid)
+	if (!process_exit)
 		return 0;
 	if (trace_python_async_context && !is_pid_tracked() && !had_context)
 		return 0;
@@ -286,6 +301,7 @@ int handle_exit(struct trace_event_raw_sched_process_template* ctx)
 
 	e->type = EVENT_TYPE_PROCESS;
 	e->exit_event = true;
+	e->process_start_ns = current_process_start_ns();
 	e->duration_ns = duration_ns;
 	e->pid = pid;
 	e->ppid = BPF_CORE_READ(task, real_parent, tgid);

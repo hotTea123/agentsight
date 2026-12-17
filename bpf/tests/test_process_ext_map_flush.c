@@ -677,13 +677,89 @@ static void test_correlated_batch_flush(void)
 {
 	as_output_set_sink(batch_sink, NULL);
 	batch_records = 100;
-	flush_pid_from_correlated_file_agg_map(1, 42);
-	test_assert(batch_emitted == 100, "exit flush drains more than 64 entries once, including ENOENT final batch");
+	flush_correlated_file_agg_map(1);
+	test_assert(batch_emitted == 100, "periodic flush drains more than 64 entries once, including ENOENT final batch");
 	flush_correlated_file_agg_map(1);
 	test_assert(batch_emitted == 100, "second flush does not duplicate consumed entries");
 	batch_error = true;
 	flush_correlated_file_agg_map(1);
 	test_assert(batch_emitted == 100, "failed batch does not serialize uninitialized values");
+	as_output_set_sink(NULL, NULL);
+}
+
+static struct correlated_file_key pending[5];
+
+int bpf_map_get_next_key(int fd, const void *key, void *next_key)
+{
+	(void)fd;
+	unsigned i = 0;
+	if (key) {
+		while (i < 5 && memcmp(&pending[i], key, sizeof(pending[i])))
+			i++;
+		i = i < 5 ? i + 1 : 0;
+	}
+	while (i < 5 && !pending[i].pid)
+		i++;
+	if (i == 5) {
+		errno = ENOENT;
+		return -1;
+	}
+	memcpy(next_key, &pending[i], sizeof(pending[i]));
+	return 0;
+}
+
+int bpf_map_lookup_and_delete_elem(int fd, const void *key, void *value)
+{
+	(void)fd;
+	for (unsigned i = 0; i < 5; i++) {
+		if (memcmp(&pending[i], key, sizeof(pending[i])))
+			continue;
+		pending[i].pid = 0;
+		*(struct correlated_file_value *)value = (struct correlated_file_value){ .count = 1 };
+		return 0;
+	}
+	errno = ENOENT;
+	return -1;
+}
+
+static void test_selective_flush(void)
+{
+	struct tool_span_context tool = { .trace_id = {1}, .span_id = {2} };
+	for (unsigned i = 0; i < 5; i++)
+		pending[i] = (struct correlated_file_key){
+			.pid = i < 2 ? 42 : 43, .tid = i + 1, .process_start_ns = i == 1 ? 200 : 100,
+			.tool_context = tool, .event_type = EVENT_TYPE_READ, .correlation_source = ASYNC_CORRELATION_TASK,
+		};
+	pending[3].tool_context.trace_id[15]++;
+	pending[4].tool_context.span_id[7]++;
+	as_output_set_sink(batch_sink, NULL);
+	batch_emitted = 0;
+	flush_matching_file_aggregates(1, 42, 100, NULL);
+	test_assert(batch_emitted == 1 && !pending[0].pid && pending[1].pid, "exit excludes reused PID and other processes");
+	flush_matching_file_aggregates(1, 0, 0, &tool);
+	flush_matching_file_aggregates(1, 0, 0, &tool);
+	test_assert(batch_emitted == 3 && !pending[1].pid && !pending[2].pid, "tool flush takes all matching processes exactly once");
+	test_assert(pending[3].pid && pending[4].pid, "tool flush requires both full trace and span IDs");
+	as_output_set_sink(NULL, NULL);
+}
+
+static void test_exec_result(void)
+{
+	char buf[4096] = {};
+	struct span_exec e = { .pid = 11, .tid = 12, .ppid = 7, .timestamp_ns = 41, .duration_ns = 83,
+		.result = -13, .execveat = true, .correlation_source = ASYNC_CORRELATION_PROCESS,
+		.filename = "denied", .full_command = "a\0中\r\1\"\xe4\xb8", .command_truncated = true, .arg_len = 10 };
+	as_output_set_sink(result_sink, buf);
+	print_span_exec_json(&e);
+	test_assert(strstr(buf, "\"full_command\":\"a 中\\u000d\\u0001\\\"\"") &&
+		strstr(buf, "\"command_truncated\":true"), "exec escapes controls and discards partial UTF-8");
+	test_assert(strstr(buf, "\"syscall_return\":-13") && strstr(buf, "\"syscall_errno\":13") &&
+		strstr(buf, "\"outcome\":\"error\"") && strstr(buf, "\"syscall_name\":\"execveat\""), "exec preserves failure");
+	e.result = 0;
+	e.execveat = false;
+	print_span_exec_json(&e);
+	test_assert(strstr(buf, "\"duration_ns\":83") && strstr(buf, "\"syscall_errno\":0") &&
+		strstr(buf, "\"outcome\":\"success\"") && strstr(buf, "\"tid\":12"), "exec success preserves duration and entry thread");
 	as_output_set_sink(NULL, NULL);
 }
 
@@ -730,6 +806,8 @@ int main(void)
 	test_rename_results();
 	test_span_file_results();
 	test_correlated_batch_flush();
+	test_selective_flush();
+	test_exec_result();
 
 	print_test_summary();
 	return (tests_failed > 0) ? 1 : 0;

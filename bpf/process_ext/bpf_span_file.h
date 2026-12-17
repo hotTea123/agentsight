@@ -237,6 +237,7 @@ static __always_inline int span_file_end(long ret)
 		struct correlated_file_key *key = bpf_map_lookup_elem(&correlated_file_key_scratch, &zero);
 		if (key) {
 			__builtin_memset(key, 0, sizeof(*key));
+			key->process_start_ns = current_process_start_ns();
 			key->pid = pending->pid;
 			key->tid = pending->tid;
 			key->event_type = kind == AS_FILE_READ ? EVENT_TYPE_READ : EVENT_TYPE_WRITE;
@@ -251,6 +252,10 @@ static __always_inline int span_file_end(long ret)
 			key->file_generation = pending->file_result.file_generation;
 			bpf_probe_read_kernel_str(key->filepath, sizeof(key->filepath), pending->file_result.filepath);
 			update_correlated_file_agg_map(key, ret > 0 ? ret : 0, pending->timestamp_ns, end);
+			/* Publish first. Either unbind sees the aggregate, or this return
+			 * observes the completed unbind and schedules a second drain. */
+			if (!binding_active(key->bound_task_id, &key->tool_context))
+				request_tool_flush(&key->tool_context);
 		}
 	} else {
 		struct event *e = bpf_ringbuf_reserve(&rb, sizeof(*e), 0);

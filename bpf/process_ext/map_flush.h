@@ -17,6 +17,79 @@
 #include "jsonl.h"
 #include "process_ext/python_async_userspace.h"
 
+/* Use byte bounds rather than the host process locale. argv may end in a
+ * partial UTF-8 character. Never append invalid bytes to the JSON stream. */
+static inline bool escape_exec_field(const char *src, char *out)
+{
+	bool incomplete = false;
+	const unsigned char *s = (const unsigned char *)src;
+	while (*s) {
+		unsigned char c = *s++;
+		if (c == '"' || c == '\\') {
+			*out++ = '\\';
+			*out++ = c;
+		} else if (c < 32) {
+			out += sprintf(out, "\\u%04x", c);
+		} else if (c < 128) {
+			*out++ = c;
+		} else {
+			int n = c < 0xc2 || c > 0xf4 ? 0 : c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
+			if (!n || (c == 0xe0 && *s < 0xa0) || (c == 0xed && *s >= 0xa0) ||
+			    (c == 0xf0 && *s < 0x90) || (c == 0xf4 && *s >= 0x90)) {
+				incomplete = true;
+				continue;
+			}
+			int i = 0;
+			while (i < n && (s[i] & 0xc0) == 0x80)
+				i++;
+			if (i == n) {
+				*out++ = c;
+				memcpy(out, s, n);
+				out += n;
+			} else {
+				incomplete = true;
+			}
+			s += i;
+		}
+	}
+	*out = 0;
+	return incomplete;
+}
+
+static inline void print_span_exec_json(const struct span_exec *e)
+{
+	struct event context = {
+		.tid = e->tid, .task_id = e->task_id, .bound_task_id = e->bound_task_id,
+		.tool_context = e->tool_context, .correlation_source = e->correlation_source,
+	};
+	char comm[TASK_COMM_LEN * 6 + 1], path[MAX_FILENAME_LEN * 6 + 1];
+	char command[MAX_COMMAND_LEN * 6 + 1];
+	escape_exec_field(e->comm, comm);
+	bool path_incomplete = escape_exec_field(e->filename, path);
+	char argv[MAX_COMMAND_LEN] = {};
+	unsigned int len = e->arg_len < MAX_COMMAND_LEN ? e->arg_len : MAX_COMMAND_LEN;
+	memcpy(argv, e->full_command, len);
+	for (unsigned int i = 0; i + 1 < len; i++)
+		if (!argv[i])
+			argv[i] = ' ';
+	argv[MAX_COMMAND_LEN - 1] = 0;
+	bool argv_incomplete = escape_exec_field(argv, command);
+	as_output_printf("{\"timestamp\":%llu,\"event\":\"EXEC\",\"comm\":\"%s\","
+		"\"pid\":%u,\"ppid\":%u,\"filename\":\"%s\",\"full_command\":\"%s\","
+		"\"command_truncated\":%s,\"filename_truncated\":%s,\"syscall_name\":\"%s\","
+		"\"syscall_return\":%d,\"syscall_errno\":%d,\"outcome\":\"%s\",\"duration_ns\":%llu",
+		e->timestamp_ns, comm, e->pid, e->ppid, path, command,
+		(e->command_truncated || argv_incomplete) ? "true" : "false",
+		(e->filename_truncated || path_incomplete) ? "true" : "false",
+		e->execveat ? "execveat" : "execve", e->result, -e->result,
+		e->result < 0 ? "error" : "success", e->duration_ns);
+	if (e->execveat)
+		as_output_printf(",\"dirfd\":%d,\"flags\":%u", e->dirfd, e->flags);
+	print_python_async_context(&context);
+	as_output_printf("}\n");
+	as_output_flush();
+}
+
 static bool print_span_file_json(const struct event *e)
 {
 	if (e->type != EVENT_TYPE_FILE_RESULT || e->correlation_source == ASYNC_CORRELATION_NONE)
@@ -358,15 +431,38 @@ done:
 	as_output_flush();
 }
 
-static inline void flush_pid_from_correlated_file_agg_map(
-	int map_fd,
-	uint32_t target_pid)
+/* Exactly one consumer deletes keys. Fetch the successor before deletion,
+ * otherwise GET_NEXT_KEY restarts at the first bucket. Atomically take the
+ * latest value, including any replacement since the key was enumerated. */
+static inline void flush_matching_file_aggregates(int fd, uint32_t pid,
+	uint64_t process_start_ns, const struct tool_span_context *tool)
 {
-	/* Hash batch deletion cannot filter by PID. An exit drains the current
-	 * batch for all targets; each record retains its own key/context. This
-	 * may split another target's interval but neither mixes nor loses it. */
-	(void)target_pid;
-	flush_correlated_file_agg_map(map_fd);
+	struct correlated_file_key key, next;
+	struct correlated_file_value value;
+	int rc = bpf_map_get_next_key(fd, NULL, &key);
+	for (unsigned i = 0; !rc && i < CORRELATED_FILE_AGG_MAX_ENTRIES; i++) {
+		rc = bpf_map_get_next_key(fd, &key, &next);
+		int next_error = errno;
+		bool match = tool ?
+			!memcmp(key.tool_context.trace_id, tool->trace_id, TRACE_ID_SIZE) &&
+			!memcmp(key.tool_context.span_id, tool->span_id, SPAN_ID_SIZE) :
+			key.pid == pid && key.process_start_ns == process_start_ns;
+		if (match) {
+			if (!bpf_map_lookup_and_delete_elem(fd, &key, &value)) {
+				if (value.count)
+					print_correlated_file_json(&key, &value);
+			} else if (errno != ENOENT) {
+				as_output_diagnostic("Cannot drain file aggregate: %s\n", strerror(errno));
+			}
+		}
+		if (!rc)
+			key = next;
+		else
+			errno = next_error;
+	}
+	if (rc && errno != ENOENT)
+		as_output_diagnostic("Cannot enumerate file aggregates: %s\n", strerror(errno));
+	as_output_flush();
 }
 
 /* Check and report overflow count, returns the total count across all CPUs */

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -49,5 +50,14 @@ func TestExportFailureAndRecovery(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestExecStatus(t *testing.T) {
+	for result, want := range map[string]int{"0": 1, "-2": 2, "-13": 2} {
+		payload := object{"event": "EXEC", "syscall_return": json.Number(result)}
+		if got := eventStatus(payload); got != want {
+			t.Errorf("exec returned %s, got status %d, want %d", result, got, want)
+		}
 	}
 }

@@ -180,6 +180,9 @@ JSON 保留 `agentsight_task_id`、`agentsight_bound_task_id`、
 按九类生成agentsight.file.*、agentsight.dir.*或agentsight.process.exec；本版保留各种open
 访问模式，不套用旧只读过滤。文件逐次结果有返回值/errno和耗时；read/write按errno聚合，
 包含0返回及失败。O_TRUNC可同时产生open/truncate语义，不能合计为两次调用。
+工具解绑和进程退出会定向排出剩余读写，周期及 stop 仍排出全部余量。
+EXEC 逐次报告加载结果。失败计时至返回，成功计时至退出或下一次成功 exec 的入口。
+同一 PID 的多次调用应分别消费。路径和命令不完整时分别设置 filename_truncated 和 command_truncated。
 详见[功能与边界](docs/03-当前版本功能与边界.md)，不重复创建LLM span或补造未知结果。
 
 timestamp_ns 是内核 CLOCK_MONOTONIC；wall_time_ns 使用本机双时钟锚点估算 Unix
@@ -208,6 +211,7 @@ get_stats 还返回目标状态/PID/启动代次、适配方式、扫描错误�
 动态加载、符号、失败清理、fork 防护及宿主信号/资源限制；`tests/header.cpp`
 检查 C++ 布局与调用。`tests/test_live.py` 在独立测试目录使用正式 LocalFunction/
 callback 和真实 BPF 检查 ID、四种关联来源、异常、重启及关闭增强对照，不访问 Jaeger。
+进程分段、命令截断和定向排出见[离线生命周期专项](docs/05-端到端验证步骤.md#5-离线生命周期专项)。
 
 `tests/test_discovery.py` 验证延迟加载、同 PID exec、fork/已观察孤儿排除、进程重启
 和多根歧义。新版 marker 的发现不要求加载 asyncio。可用独立 ELF 副本验证改变 Build ID 后仍能采集。

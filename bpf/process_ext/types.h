@@ -18,6 +18,7 @@ struct agg_key {
 };
 
 struct correlated_file_key {
+	__u64 process_start_ns;
 	__u32 pid;
 	__u32 tid;
 	__u32 event_type;

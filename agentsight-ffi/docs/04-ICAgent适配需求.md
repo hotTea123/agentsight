@@ -96,7 +96,7 @@ ICAgent加载libagentsight，消费已关联的系统证据，生成原始工具
 | FILE_OPEN | 路径、dirfd、flags、返回值/errno、耗时 | 打开成功不等于已读取内容 |
 | FILE_WRITE / FILE_READ | 路径、count、total_bytes、errno/outcome、覆盖时长、累计调用耗时、最大单次耗时、计时完整性 | 两种时长均展示；不能伪造逐次span、内容或持久化成功；0字节不等于未调用 |
 | FILE_RENAME | 源/目标、syscall_return、可用errno、实测耗时 | 单个操作失败不自动修改工具总体状态 |
-| PROCESS_EXEC | 可用程序/命令及进程信息 | 不能当作命令已结束或成功退出 |
+| PROCESS_EXEC | 路径、命令、截断标志、进程信息、加载结果、errno、耗时 | 仅按加载结果设置 OK 或 ERROR，不能依据退出码判定 |
 | FILE_DELETE | 路径、dirfd、返回值/errno、耗时 | unlink成功不等于磁盘数据已擦除 |
 | DIR_CREATE / DIR_DELETE | 路径、dirfd、返回值/errno、耗时 | 失败操作不能标为已完成 |
 | FILE_TRUNCATE | 路径/可用FD、requested_length、实际syscall及结果、耗时 | O_TRUNC可能与open为同一调用，不重复计为两次syscall |
@@ -113,7 +113,9 @@ schema 3读写聚合的开始为首次调用入口、结束为末次返回。具
 - 同时保留max_syscall_duration_ns、count、timed_count和timing_complete，均加`agentsight.`前缀。
 - 按每批聚合展示；不要假设同一工具/文件只会收到一条，不能把不同批次当重复数据丢弃。
 - schema 2到3不是C结构变化，但时间语义变化；旧消费者不得静默解释新版事件。
-- exec仍是瞬时证据，无真实耗时；不要宣称读写计时补齐后所有事件都有耗时。
+- EXEC 使用同一时间条公式。逐条处理同 PID 的成功段与失败尝试，禁止一律标 OK。
+  失败尝试可能位于成功段内部。成功段可能晚于原工具结束才交付，仍使用原父 ID。
+  保留 command_truncated 和 filename_truncated，不能将截断前缀解释为完整命令或路径。
 
 相对路径保留dirfd，不编造成绝对路径。
 

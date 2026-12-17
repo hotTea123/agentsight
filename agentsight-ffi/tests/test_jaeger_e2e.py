@@ -552,6 +552,8 @@ def check_probes(args, pid, mask, case):
         "span_fdget":bool(mask&(2|128|256)),
         "trace_renameat":bool(mask&4),"trace_unlinkat":bool(mask&(16|64)),
         "trace_mkdirat":bool(mask&32),"trace_ftruncate":bool(mask&128),
+        "execve_enter":bool(mask&8),"execve_exit":bool(mask&8),
+        "execveat_enter":bool(mask&8),"execveat_exit":bool(mask&8),
         "handle_exec":True,"handle_exit":True,"python_tool_context_bind":True,
         "python_tool_context_unbind":True,"python_tool_context_switch":True,
         "python_task_step_enter":False,"python_task_step_exit":False,"python_task_init_enter":False,
@@ -631,10 +633,16 @@ def verify(args, expected, events, mask, enabled=True):
         if op["kind"] not in selected: continue
         matches=[e for e in rows if e["parent_span_id"]==op["parent_span_id"] and
                  e["payload"]["event"]==op["kind"] and
-                 (op["kind"]=="EXEC" or e["payload"].get("filepath")==op["path"])]
+                 e["payload"].get("filename" if op["kind"]=="EXEC" else "filepath")==op["path"]]
         assert matches, ("missing evidence",op)
-        if op["kind"] not in ("EXEC",):
-            assert any(e["payload"].get("syscall_errno",0)==op["errno"] for e in matches),("wrong outcome",op,matches)
+        assert any(e["payload"].get("syscall_errno",0)==op["errno"] for e in matches),("wrong outcome",op,matches)
+        if op["kind"] == "EXEC":
+            for event in matches:
+                payload = event["payload"]
+                assert payload["duration_ns"] == event["duration_ns"] > 0, event
+                assert isinstance(payload["command_truncated"], bool), event
+                assert payload["syscall_return"] == -payload["syscall_errno"], event
+                assert payload["outcome"] == ("error" if payload["syscall_errno"] else "success"), event
         if "requested_length" in op:
             assert any(e["payload"].get("requested_length")==op["requested_length"] for e in matches)
         if "source_path" in op:

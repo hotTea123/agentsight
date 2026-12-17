@@ -143,11 +143,16 @@ struct {
 	__type(value, u8);
 } python_context_poisoned SEC(".maps");
 
+struct inherited_span {
+	struct tool_span_context context;
+	u64 owner;
+};
+
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
 	__uint(max_entries, MAX_TRACKED_PIDS);
 	__type(key, u32);
-	__type(value, struct tool_span_context);
+	__type(value, struct inherited_span);
 } python_process_spans SEC(".maps");
 
 struct {
@@ -205,6 +210,41 @@ static __always_inline int resolve_python_task_span(
 		candidate = parent->parent_task_id;
 	}
 	return 0;
+}
+
+/* A fork inherits a reference to the original binding, not its lifetime. */
+static __noinline bool binding_active(u64 owner, const struct tool_span_context *context)
+{
+	if (marker_switches) {
+		struct marker_binding_key key = { .owner = owner, .tgid = python_target_pid };
+		__builtin_memcpy(key.span_id, context->span_id, SPAN_ID_SIZE);
+		struct tool_span_context *live = bpf_map_lookup_elem(&marker_bindings, &key);
+		return live && !__builtin_memcmp(live->trace_id, context->trace_id, TRACE_ID_SIZE);
+	}
+	struct python_task_key key = { .tgid = python_target_pid, .task_id = owner };
+	struct tool_span_stack *stack = bpf_map_lookup_elem(&python_task_spans, &key);
+	if (!stack || stack->invalid || stack->depth > MAX_TOOL_BINDING_DEPTH)
+		return false;
+#pragma unroll
+	for (int i = 0; i < MAX_TOOL_BINDING_DEPTH; i++)
+		if (i < stack->depth && !__builtin_memcmp(&stack->contexts[i], context,
+							 TRACE_ID_SIZE + SPAN_ID_SIZE))
+			return true;
+	return false;
+}
+
+static __always_inline void request_tool_flush(const struct tool_span_context *context)
+{
+	if (!(enhancement_event_mask & (AS_SELECT_READ | AS_SELECT_WRITE)))
+		return;
+	struct tool_flush *notice = bpf_ringbuf_reserve(&rb, sizeof(*notice), 0);
+	if (!notice) {
+		count_python_ring_drop();
+		return;
+	}
+	notice->type = EVENT_TYPE_TOOL_FLUSH;
+	notice->context = *context;
+	bpf_ringbuf_submit(notice, 0);
 }
 
 static __always_inline int current_python_span(
@@ -267,11 +307,11 @@ static __always_inline int current_python_span(
 process_fallback:
 	if (bpf_map_lookup_elem(&python_process_suppressed, &tgid))
 		return -1;
-	struct tool_span_context *process_context =
-		bpf_map_lookup_elem(&python_process_spans, &tgid);
-	if (!process_context)
+	struct inherited_span *inherited = bpf_map_lookup_elem(&python_process_spans, &tgid);
+	if (!inherited || !binding_active(inherited->owner, &inherited->context))
 		return 0;
-	bpf_probe_read_kernel(context, sizeof(*context), process_context);
+	*bound_task_id = inherited->owner;
+	*context = inherited->context;
 	*source = ASYNC_CORRELATION_PROCESS;
 	return 1;
 }
@@ -329,7 +369,8 @@ static __always_inline void propagate_python_context_to_child(u32 child_pid)
 		return;
 	int resolved = current_python_span(&context, &task_id, &bound_task_id, &source);
 	if (resolved > 0) {
-		if (bpf_map_update_elem(&python_process_spans, &child_pid, &context, BPF_ANY))
+		struct inherited_span child = { .context = context, .owner = bound_task_id };
+		if (bpf_map_update_elem(&python_process_spans, &child_pid, &child, BPF_ANY))
 			count_python_association_drop();
 	} else if (resolved < 0) {
 		u8 suppressed = 1;
@@ -405,8 +446,15 @@ int BPF_UPROBE(
 	if (marker_switches) {
 		struct marker_binding_key binding = { .owner = task_id, .tgid = key.tgid };
 		int rc = bpf_probe_read_user(binding.span_id, SPAN_ID_SIZE, span_id);
-		if (!rc)
+		if (!rc) {
+			struct tool_span_context *bound = bpf_map_lookup_elem(&marker_bindings, &binding);
+			if (!bound)
+				return 0;
+			struct tool_span_context ended = *bound;
 			rc = bpf_map_delete_elem(&marker_bindings, &binding);
+			if (!rc)
+				request_tool_flush(&ended);
+		}
 		if (rc && rc != -2) {
 			count_python_association_drop();
 			python_context_disable_target();
@@ -426,6 +474,7 @@ int BPF_UPROBE(
 		python_context_disable_target();
 		return 0;
 	}
+	unsigned int previous_depth = updated.depth;
 	if (!python_tool_stack_unbind(&updated, requested_span_id))
 		return 0;
 	int err;
@@ -436,6 +485,8 @@ int BPF_UPROBE(
 	if (err) {
 		count_python_association_drop();
 		python_context_disable_target();
+	} else if (updated.depth < previous_depth) {
+		request_tool_flush(&updated.contexts[updated.depth & (MAX_TOOL_BINDING_DEPTH - 1)]);
 	}
 	return 0;
 }

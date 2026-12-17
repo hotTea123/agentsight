@@ -152,6 +152,26 @@ func (e *exporter) flush() { done := make(chan struct{}); e.queue <- exportItem{
 
 var names = []string{"", "file.open", "file.write", "file.rename", "process.exec", "file.delete", "dir.create", "dir.delete", "file.truncate", "file.read"}
 
+func eventStatus(payload object) int {
+	status := 0
+	if outcome, ok := payload["outcome"].(string); ok {
+		if outcome == "error" {
+			status = 2
+		} else if outcome == "success" {
+			status = 1
+		}
+	}
+	if r, ok := payload["syscall_return"].(json.Number); ok {
+		n, _ := r.Int64()
+		if n < 0 {
+			status = 2
+		} else {
+			status = 1
+		}
+	}
+	return status
+}
+
 func convert(event *C.AgentsightEvent) (object, object, error) {
 	if event.schema_version != 3 || int(event.event_type) >= len(names) || event.event_type == 0 {
 		return nil, nil, fmt.Errorf("unknown schema/type")
@@ -187,25 +207,7 @@ func convert(event *C.AgentsightEvent) (object, object, error) {
 	if event.duration_ns == 0 {
 		attributes = append(attributes, attr("agentsight.duration.known", false))
 	}
-	status := 0
-	if outcome, ok := payload["outcome"].(string); ok {
-		if outcome == "error" {
-			status = 2
-		} else if outcome == "success" {
-			status = 1
-		}
-	}
-	if r, ok := payload["syscall_return"].(json.Number); ok {
-		n, _ := r.Int64()
-		if n < 0 {
-			status = 2
-		} else {
-			status = 1
-		}
-	}
-	if event.event_type == C.AGENTSIGHT_EVENT_PROCESS_EXEC {
-		status = 1
-	}
+	status := eventStatus(payload)
 	start := uint64(event.wall_time_ns)
 	end := start + uint64(event.duration_ns)
 	if end < start {

@@ -213,7 +213,7 @@ $(LIBBLAZESYM_HEADER): $(LIBBLAZESYM_SRC)/target/release/libblazesym.a | $(OUTPU
 	$(Q)cp $(LIBBLAZESYM_SRC)/target/release/blazesym.h $@
 
 # Extra dependencies for process BPF extension headers
-$(OUTPUT)/process.bpf.o: $(wildcard process_ext/*.h)
+$(OUTPUT)/process.bpf.o: process.h $(wildcard process_ext/*.h)
 $(OUTPUT)/process.o: $(wildcard process_ext/*.h) process_output.h process_core.h
 
 # Separate PIC dependency tree for the in-process library; never reuse the

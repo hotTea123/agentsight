@@ -74,6 +74,29 @@ enum event_type {
 	EVENT_TYPE_FILE_OPERATION = 2,
 	EVENT_TYPE_FILE_RENAME_RESULT = 3,
 	EVENT_TYPE_FILE_RESULT = 4,
+	EVENT_TYPE_TOOL_FLUSH = 5,
+	EVENT_TYPE_SPAN_EXEC = 6,
+};
+
+/* Private ring records, never exposed through the public C ABI. */
+struct tool_flush {
+	enum event_type type;
+	struct tool_span_context context;
+};
+
+struct span_exec {
+	enum event_type type;
+	unsigned int pid, tid, ppid;
+	unsigned long long timestamp_ns, duration_ns;
+	unsigned long long task_id, bound_task_id;
+	struct tool_span_context tool_context;
+	int result, dirfd;
+	unsigned int flags, arg_len;
+	unsigned char correlation_source;
+	bool execveat, command_truncated, filename_truncated;
+	char comm[TASK_COMM_LEN];
+	char filename[MAX_FILENAME_LEN + 1]; /* one byte of truncation lookahead */
+	char full_command[MAX_COMMAND_LEN];
 };
 
 struct event {
@@ -130,6 +153,7 @@ struct event {
 			unsigned char variant; /* 0: rename, 1: renameat, 2: renameat2 */
 		} file_rename;
 	};
+	unsigned long long process_start_ns; /* EXIT only, protects against PID reuse */
 	bool exit_event;
 };
 
