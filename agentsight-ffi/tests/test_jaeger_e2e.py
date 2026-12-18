@@ -37,7 +37,7 @@ def save(path, data):
 
 def save_capture_config(path, mask, queue_capacity=None):
     effective = mask or 255
-    config = {"events": [name for i, name in enumerate(SELECT_NAMES) if effective & (1 << i)],
+    config = {"events": {name: [] for i, name in enumerate(SELECT_NAMES) if effective & (1 << i)},
               "discovery_interval_ms": 100}
     if queue_capacity is not None:
         config["queue_capacity"] = queue_capacity

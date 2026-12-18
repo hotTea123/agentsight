@@ -3,12 +3,14 @@ use super::{
     AGENTSIGHT_SELECT_FILE_OPEN, AGENTSIGHT_SELECT_FILE_READ, AGENTSIGHT_SELECT_FILE_RENAME,
     AGENTSIGHT_SELECT_FILE_TRUNCATE, AGENTSIGHT_SELECT_FILE_WRITE, AGENTSIGHT_SELECT_PROCESS_EXEC,
     error,
+    filter::{Filters, Rule},
 };
 use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, Visitor};
 use serde_json::Value;
 use std::{
     ffi::{CStr, CString, c_char},
     fmt,
+    sync::Arc,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
 };
 
@@ -21,11 +23,12 @@ pub(crate) struct Config {
     pub(crate) procfs_root: CString,
     pub(crate) interval_ms: u32,
     pub(crate) event_mask: u64,
+    pub(crate) filters: Arc<Filters>,
 }
 
 #[derive(Default)]
 struct RawConfig {
-    events: Option<Value>,
+    events: Option<Events>,
     queue_capacity: Option<Value>,
     max_queue_bytes: Option<Value>,
     discovery_interval_ms: Option<Value>,
@@ -55,7 +58,13 @@ impl<'de> Visitor<'de> for RawConfigVisitor {
         let mut raw = RawConfig::default();
         while let Some(key) = map.next_key::<String>()? {
             let slot = match key.as_str() {
-                "events" => &mut raw.events,
+                "events" => {
+                    if raw.events.is_some() {
+                        return Err(M::Error::duplicate_field("events"));
+                    }
+                    raw.events = Some(map.next_value()?);
+                    continue;
+                }
                 "queue_capacity" => &mut raw.queue_capacity,
                 "max_queue_bytes" => &mut raw.max_queue_bytes,
                 "discovery_interval_ms" => &mut raw.discovery_interval_ms,
@@ -82,55 +91,75 @@ impl<'de> Deserialize<'de> for RawConfig {
     }
 }
 
+// Read event keys directly. Deserializing the object into Value first would
+// silently discard duplicate keys and potentially change the filtering policy.
+#[derive(Default)]
+struct Events {
+    mask: u64,
+    filters: Filters,
+}
+
+struct EventsVisitor;
+
+impl<'de> Visitor<'de> for EventsVisitor {
+    type Value = Events;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a non-empty `events` object mapping event names to path arrays")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Events, M::Error> {
+        let mut events = Events::default();
+        while let Some(name) = map.next_key::<String>()? {
+            let bit = match name.as_str() {
+                "AGENTSIGHT_SELECT_FILE_OPEN" => AGENTSIGHT_SELECT_FILE_OPEN,
+                "AGENTSIGHT_SELECT_FILE_WRITE" => AGENTSIGHT_SELECT_FILE_WRITE,
+                "AGENTSIGHT_SELECT_FILE_RENAME" => AGENTSIGHT_SELECT_FILE_RENAME,
+                "AGENTSIGHT_SELECT_PROCESS_EXEC" => AGENTSIGHT_SELECT_PROCESS_EXEC,
+                "AGENTSIGHT_SELECT_FILE_DELETE" => AGENTSIGHT_SELECT_FILE_DELETE,
+                "AGENTSIGHT_SELECT_DIR_CREATE" => AGENTSIGHT_SELECT_DIR_CREATE,
+                "AGENTSIGHT_SELECT_DIR_DELETE" => AGENTSIGHT_SELECT_DIR_DELETE,
+                "AGENTSIGHT_SELECT_FILE_TRUNCATE" => AGENTSIGHT_SELECT_FILE_TRUNCATE,
+                "AGENTSIGHT_SELECT_FILE_READ" => AGENTSIGHT_SELECT_FILE_READ,
+                _ => return Err(M::Error::custom(format!("unknown event `{name}`"))),
+            };
+            if events.mask & bit != 0 {
+                return Err(M::Error::custom(format!("duplicate event `{name}`")));
+            }
+            events.mask |= bit;
+            let Value::Array(paths) = map.next_value::<Value>()? else {
+                return Err(M::Error::custom(format!("events.{name} must be an array")));
+            };
+            let rules = &mut events.filters[bit.trailing_zeros() as usize];
+            for (i, path) in paths.into_iter().enumerate() {
+                let Value::String(path) = path else {
+                    return Err(M::Error::custom(format!("events.{name}[{i}] must be a string")));
+                };
+                rules.push(Rule::parse(path).map_err(|reason| {
+                    M::Error::custom(format!("events.{name}[{i}]: {reason}"))
+                })?);
+            }
+        }
+        if events.mask == 0 {
+            return Err(M::Error::custom("field `events` must not be empty"));
+        }
+        Ok(events)
+    }
+}
+
+impl<'de> Deserialize<'de> for Events {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(EventsVisitor)
+    }
+}
+
 fn parse_config(bytes: &[u8]) -> Result<Config, (i32, String)> {
     let raw: RawConfig = serde_json::from_slice(bytes)
         .map_err(|e| error(libc::EINVAL, format!("invalid JSON configuration: {e}")))?;
 
     let events = raw.events.ok_or_else(|| {
-        error(
-            libc::EINVAL,
-            "field `events` is required and must be a non-empty array",
-        )
+        error(libc::EINVAL, "field `events` is required and must be a non-empty object")
     })?;
-    let Value::Array(events) = events else {
-        return Err(error(
-            libc::EINVAL,
-            "field `events` must be a non-empty array of event names",
-        ));
-    };
-    if events.is_empty() {
-        return Err(error(
-            libc::EINVAL,
-            "field `events` must not be empty; there is no default event selection",
-        ));
-    }
-    let mut event_mask = 0;
-    for (index, event) in events.iter().enumerate() {
-        let Some(name) = event.as_str() else {
-            return Err(error(
-                libc::EINVAL,
-                format!("field `events[{index}]` must be an event name string"),
-            ));
-        };
-        let bit = match name {
-            "AGENTSIGHT_SELECT_FILE_OPEN" => AGENTSIGHT_SELECT_FILE_OPEN,
-            "AGENTSIGHT_SELECT_FILE_WRITE" => AGENTSIGHT_SELECT_FILE_WRITE,
-            "AGENTSIGHT_SELECT_FILE_RENAME" => AGENTSIGHT_SELECT_FILE_RENAME,
-            "AGENTSIGHT_SELECT_PROCESS_EXEC" => AGENTSIGHT_SELECT_PROCESS_EXEC,
-            "AGENTSIGHT_SELECT_FILE_DELETE" => AGENTSIGHT_SELECT_FILE_DELETE,
-            "AGENTSIGHT_SELECT_DIR_CREATE" => AGENTSIGHT_SELECT_DIR_CREATE,
-            "AGENTSIGHT_SELECT_DIR_DELETE" => AGENTSIGHT_SELECT_DIR_DELETE,
-            "AGENTSIGHT_SELECT_FILE_TRUNCATE" => AGENTSIGHT_SELECT_FILE_TRUNCATE,
-            "AGENTSIGHT_SELECT_FILE_READ" => AGENTSIGHT_SELECT_FILE_READ,
-            _ => {
-                return Err(error(
-                    libc::EINVAL,
-                    format!("field `events[{index}]` contains unknown event `{name}`"),
-                ));
-            }
-        };
-        event_mask |= bit;
-    }
 
     let integer = |value: Option<Value>, field: &str| -> Result<Option<u64>, (i32, String)> {
         value
@@ -199,7 +228,8 @@ fn parse_config(bytes: &[u8]) -> Result<Config, (i32, String)> {
         bytes: bytes as usize,
         procfs_root,
         interval_ms: interval as u32,
-        event_mask,
+        event_mask: events.mask,
+        filters: Arc::new(events.filters),
     })
 }
 

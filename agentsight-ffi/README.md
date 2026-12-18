@@ -114,9 +114,31 @@ free 会先 stop 并丢弃尚未取出的队列数据；已取出的事件独立
 不再由ICAgent提供PID、Python路径、marker路径、四个偏移、struct_size/abi_version/event_mask。
 
 JSON顶层只允许`events`、`queue_capacity`、`max_queue_bytes`、`discovery_interval_ms`、`procfs_root`。
-`events`必填非空，只接受9个完整`AGENTSIGHT_SELECT_*`名称并去重，无默认；DEFAULT/ALL宏名称、空数组、
-未知字段、重复key、显式null、错误类型、负数/小数/溢出及嵌入NUL均拒绝。
-`examples/go/config.json`列出原默认8类，`config-open-write.json`是最小open/write示例。
+**升级时同步替换 JSON 文件和采集库。** `events` 现在是必填的非空对象。旧数组返回 `-EINVAL`。
+每个键开启一种事件，值为该事件独立的路径黑名单。未列出的事件关闭，`[]` 开启且不过滤。
+将旧数组中的每个名称改成一个键，配上 `[]` 即可保留原采集范围。无默认黑名单。
+
+```json
+{
+  "events": {
+    "AGENTSIGHT_SELECT_FILE_OPEN": ["/usr/lib64/", "/etc/ld.so.cache"],
+    "AGENTSIGHT_SELECT_FILE_READ": ["**/__pycache__/**"],
+    "AGENTSIGHT_SELECT_FILE_WRITE": []
+  }
+}
+```
+
+[八类事件](examples/go/config.json)和[最小 open/write 示例](examples/go/config-open-write.json)
+均使用空名单。[可选降噪示例](examples/go/config-noise-reduction.json)开启九类事件，
+OPEN 和 READ 各配置相同的 18 条规则，其余七类不设过滤。规则覆盖系统运行库、语言环境、
+时区配置、Python 依赖目录、`__pycache__` 和 `pyvenv.cfg`。在 `/sys/` 下仅精确过滤
+`/sys/devices/system/cpu/online`，保留同目录的 `possible` 等文件。不按 `.pyc`、`.log` 或 `.tmp`
+后缀过滤，名单外的独立字节码文件、日志和临时文件会保留。
+
+其中 `/dev/null`、`/dev/zero`、`/dev/urandom` 和 `/dev/random` 为试用规则，
+可从两份名单中同时移除，对照同一工具的事件量。工具主动访问名单内路径时，
+成功、失败及写模式 OPEN 都会被过滤。排查依赖加载或访问失败时可将对应名单改为 `[]`。
+匹配方式和错误处理见[接口说明第 4.2 节](docs/01-动态库接口说明.md#42-按事件过滤路径)。
 
 - `procfs_root`：缺省或空串为`/proc`；必须是宿主PID视图且采集进程在宿主PID namespace。
 - `discovery_interval_ms`：缺省或0为1000，非零允许100～60000；扫描不是零延迟发现。

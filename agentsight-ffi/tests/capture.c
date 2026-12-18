@@ -105,8 +105,9 @@ int main(int argc, char **argv)
     }
     AgentsightStats stats;
     check(h, agentsight_get_stats(h, &stats, sizeof(stats)));
-    printf("{\"stats\":{\"received\":%llu,\"enqueued\":%llu,\"delivered\":%llu,\"dropped\":%llu,\"invalid\":%llu,\"backend_errors\":%llu,\"kernel_ring_dropped\":%llu,\"output_dropped\":%llu,\"aggregate_overflow\":%llu}}\n",
-           (unsigned long long)stats.received_records, (unsigned long long)stats.enqueued_events,
+    printf("{\"stats\":{\"received\":%llu,\"filtered\":%llu,\"enqueued\":%llu,\"delivered\":%llu,\"dropped\":%llu,\"invalid\":%llu,\"backend_errors\":%llu,\"kernel_ring_dropped\":%llu,\"output_dropped\":%llu,\"aggregate_overflow\":%llu}}\n",
+           (unsigned long long)stats.received_records, (unsigned long long)stats.filtered_records,
+           (unsigned long long)stats.enqueued_events,
            (unsigned long long)stats.delivered_events, (unsigned long long)stats.queue_dropped_events,
            (unsigned long long)stats.invalid_records, (unsigned long long)stats.backend_errors,
            (unsigned long long)stats.kernel_ring_dropped, (unsigned long long)stats.output_dropped_records,

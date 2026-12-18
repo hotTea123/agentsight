@@ -49,9 +49,10 @@ def run(args):
     args.workdir.mkdir(parents=True, exist_ok=False)
     path = args.workdir / "capture.jsonl"
     config = args.workdir / "capture-config.json"
-    config.write_text(json.dumps({"events": ["AGENTSIGHT_SELECT_FILE_OPEN", "AGENTSIGHT_SELECT_FILE_WRITE",
+    config.write_text(json.dumps({"events": {name: [] for name in (
+        "AGENTSIGHT_SELECT_FILE_OPEN", "AGENTSIGHT_SELECT_FILE_WRITE",
         "AGENTSIGHT_SELECT_FILE_RENAME", "AGENTSIGHT_SELECT_PROCESS_EXEC", "AGENTSIGHT_SELECT_FILE_DELETE",
-        "AGENTSIGHT_SELECT_DIR_CREATE", "AGENTSIGHT_SELECT_DIR_DELETE", "AGENTSIGHT_SELECT_FILE_TRUNCATE"],
+        "AGENTSIGHT_SELECT_DIR_CREATE", "AGENTSIGHT_SELECT_DIR_DELETE", "AGENTSIGHT_SELECT_FILE_TRUNCATE")},
         "discovery_interval_ms": 100}, indent=2) + "\n")
     processes, children = [], []
     def app(loaded=False, marker=None):

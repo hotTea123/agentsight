@@ -53,7 +53,10 @@ ICAgent加载libagentsight，消费已关联的系统证据，生成原始工具
 
 - 调用前确认库和头文件均为ABI v4，识别schema v3；不得沿用旧AgentsightConfig指针调用。
 - 只向`agentsight_set_config`传JSON文件绝对路径，不填struct_size/abi_version/event_mask。
-- JSON events必填非空，精确列出所需9类名称；重复名称去重，空列表/未知字段/重复key/显式null拒绝。
+- 部署时同时更新库和配置。`events` 必须是非空对象，每个完整事件名对应独立的路径黑名单数组。
+  未列出的事件关闭，`[]` 开启且不过滤。旧版数组、未知字段、重复键、非法规则及显式 null 均拒绝。
+  无需 ICAgent 匹配路径。规则与迁移见[接口说明第 4.2 节](01-动态库接口说明.md#42-按事件过滤路径)。
+- 命中黑名单的记录不会交付宿主。`filtered_records` 包含这些记录及其他正常过滤原因，不能计作队列丢弃。
 - 按需下发procfs_root、discovery_interval_ms、queue_capacity、max_queue_bytes；缺省及数值0/空procfs沿用文档默认和范围。
 - 按公开范围校验配置，禁止误把队列字节预算解释为整个ICAgent内存限额。
 - 节点内管理一个活跃采集实例，避免多条插件配置重复启动。

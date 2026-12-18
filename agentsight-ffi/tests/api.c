@@ -46,7 +46,7 @@ int main(int argc, char **argv)
         char config_path[] = "/tmp/agentsight-api-config-XXXXXX";
         int config_fd = mkstemp(config_path);
         assert(config_fd >= 0);
-        const char config[] = "{\"events\":[\"AGENTSIGHT_SELECT_FILE_OPEN\"],\"procfs_root\":\"/nonexistent-agentsight-test/proc\",\"discovery_interval_ms\":100}\n";
+        const char config[] = "{\"events\":{\"AGENTSIGHT_SELECT_FILE_OPEN\":[]},\"procfs_root\":\"/nonexistent-agentsight-test/proc\",\"discovery_interval_ms\":100}\n";
         assert(write(config_fd, config, sizeof(config) - 1) == (ssize_t)(sizeof(config) - 1));
         assert(close(config_fd) == 0);
         assert(agentsight_set_config(h, config_path) == 0);

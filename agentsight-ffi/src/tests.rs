@@ -47,10 +47,10 @@ fn selection_json(mask: u64) -> String {
         .iter()
         .enumerate()
         .filter(|(index, _)| mask & (1 << index) != 0)
-        .map(|(_, name)| format!("\"{name}\""))
+        .map(|(_, name)| format!("\"{name}\":[]"))
         .collect::<Vec<_>>()
         .join(",");
-    format!("{{\"events\":[{events}]}}")
+    format!("{{\"events\":{{{events}}}}}")
 }
 
 fn set_json(h: *mut AgentsightHandle, json: &str) -> i32 {
@@ -273,7 +273,7 @@ fn byte_limit_and_truncated_serialization_are_counted() {
 }
 
 #[test]
-fn config_defaults_boundaries_deduplication_and_owned_file_contents() {
+fn config_defaults_boundaries_and_owned_file_contents() {
     unsafe {
         let h = handle();
         selected_config(
@@ -295,7 +295,7 @@ fn config_defaults_boundaries_deduplication_and_owned_file_contents() {
         let path = dir.config(
             "config.json",
             r#"{
-                "events":["AGENTSIGHT_SELECT_FILE_OPEN","AGENTSIGHT_SELECT_FILE_OPEN","AGENTSIGHT_SELECT_FILE_READ"],
+                "events":{"AGENTSIGHT_SELECT_FILE_OPEN":[],"AGENTSIGHT_SELECT_FILE_READ":[]},
                 "queue_capacity":65536,
                 "max_queue_bytes":1073741824,
                 "discovery_interval_ms":60000,
@@ -325,19 +325,19 @@ fn config_defaults_boundaries_deduplication_and_owned_file_contents() {
         ] {
             configure(
                 h,
-                &format!("{{\"events\":[\"AGENTSIGHT_SELECT_FILE_OPEN\"],\"{field}\":{value}}}"),
+                &format!("{{\"events\":{{\"AGENTSIGHT_SELECT_FILE_OPEN\":[]}},\"{field}\":{value}}}"),
             );
             let snapshot = config_snapshot(h);
             assert_eq!((snapshot.0, snapshot.1, snapshot.2), (1024, 16777216, 1000));
         }
         configure(
             h,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"procfs_root":""}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"procfs_root":""}"#,
         );
         assert_eq!(config_snapshot(h).4.to_str().unwrap(), "/proc");
         for json in [
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"queue_capacity":1,"max_queue_bytes":1024,"discovery_interval_ms":100}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"queue_capacity":65536,"max_queue_bytes":1073741824,"discovery_interval_ms":60000}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"queue_capacity":1,"max_queue_bytes":1024,"discovery_interval_ms":100}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"queue_capacity":65536,"max_queue_bytes":1073741824,"discovery_interval_ms":60000}"#,
         ] {
             configure(h, json);
         }
@@ -358,7 +358,7 @@ fn invalid_json_and_paths_preserve_the_complete_old_configuration() {
         assert_eq!(agentsight_set_config(h, long_path.as_ptr()), -libc::EINVAL);
         configure(
             h,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN","AGENTSIGHT_SELECT_FILE_WRITE"],"queue_capacity":22,"max_queue_bytes":4096,"discovery_interval_ms":250,"procfs_root":"/old-proc"}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[],"AGENTSIGHT_SELECT_FILE_WRITE":[]},"queue_capacity":22,"max_queue_bytes":4096,"discovery_interval_ms":250,"procfs_root":"/old-proc"}"#,
         );
         let before = config_snapshot(h);
         let invalid = [
@@ -368,48 +368,58 @@ fn invalid_json_and_paths_preserve_the_complete_old_configuration() {
             "null",
             "{}",
             r#"{"events":[]}"#,
+            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"]}"#,
+            r#"{"events":{}}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[],"AGENTSIGHT_SELECT_FILE_OPEN":[]}}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":null}}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":"/usr/"}}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[1]}}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[""]}}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":["a\u0000b"]}}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":["a**b"]}}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":["/log/***/"]}}"#,
             r#"{"events":null}"#,
             r#"{"events":"AGENTSIGHT_SELECT_FILE_OPEN"}"#,
             r#"{"events":[null]}"#,
             r#"{"events":[1]}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_DEFAULT"]}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_ALL"]}"#,
-            r#"{"events":["agentsight_select_file_open"]}"#,
-            r#"{"events":["FILE_OPEN"]}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"unknown":1}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"events":["AGENTSIGHT_SELECT_FILE_WRITE"]}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"queue_capacity":1,"queue_capacity":2}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"max_queue_bytes":1024,"max_queue_bytes":2048}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"discovery_interval_ms":100,"discovery_interval_ms":200}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"procfs_root":"/proc","procfs_root":"/proc"}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"queue_capacity":null}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"queue_capacity":true}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"queue_capacity":"1"}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"queue_capacity":-1}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"queue_capacity":1.5}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"queue_capacity":18446744073709551616}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"queue_capacity":65537}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"max_queue_bytes":1023}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"max_queue_bytes":1073741825}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"max_queue_bytes":null}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"max_queue_bytes":false}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"max_queue_bytes":"1024"}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"max_queue_bytes":-1}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"max_queue_bytes":1.5}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"discovery_interval_ms":99}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"discovery_interval_ms":60001}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"discovery_interval_ms":null}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"discovery_interval_ms":false}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"discovery_interval_ms":"1000"}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"discovery_interval_ms":-1}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"discovery_interval_ms":1.5}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"procfs_root":null}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"procfs_root":1}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"procfs_root":false}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"procfs_root":[]}"#,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"procfs_root":"relative"}"#,
-            "{\"events\":[\"AGENTSIGHT_SELECT_FILE_OPEN\"],\"procfs_root\":\"/bad\\u0000path\"}",
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"]} trailing"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_DEFAULT":[]}}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_ALL":[]}}"#,
+            r#"{"events":{"agentsight_select_file_open":[]}}"#,
+            r#"{"events":{"FILE_OPEN":[]}}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"unknown":1}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"events":{"AGENTSIGHT_SELECT_FILE_WRITE":[]}}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"queue_capacity":1,"queue_capacity":2}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"max_queue_bytes":1024,"max_queue_bytes":2048}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"discovery_interval_ms":100,"discovery_interval_ms":200}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"procfs_root":"/proc","procfs_root":"/proc"}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"queue_capacity":null}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"queue_capacity":true}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"queue_capacity":"1"}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"queue_capacity":-1}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"queue_capacity":1.5}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"queue_capacity":18446744073709551616}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"queue_capacity":65537}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"max_queue_bytes":1023}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"max_queue_bytes":1073741825}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"max_queue_bytes":null}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"max_queue_bytes":false}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"max_queue_bytes":"1024"}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"max_queue_bytes":-1}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"max_queue_bytes":1.5}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"discovery_interval_ms":99}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"discovery_interval_ms":60001}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"discovery_interval_ms":null}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"discovery_interval_ms":false}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"discovery_interval_ms":"1000"}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"discovery_interval_ms":-1}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"discovery_interval_ms":1.5}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"procfs_root":null}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"procfs_root":1}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"procfs_root":false}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"procfs_root":[]}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"procfs_root":"relative"}"#,
+            "{\"events\":{\"AGENTSIGHT_SELECT_FILE_OPEN\":[]},\"procfs_root\":\"/bad\\u0000path\"}",
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]}} trailing"#,
         ];
         for json in invalid {
             assert_eq!(
@@ -478,7 +488,7 @@ fn nonempty_queue_rejects_different_config_without_changing_lifecycle_or_data() 
         let h = handle();
         configure(
             h,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN","AGENTSIGHT_SELECT_FILE_WRITE"],"queue_capacity":22,"max_queue_bytes":4096,"discovery_interval_ms":250,"procfs_root":"/old-proc"}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[],"AGENTSIGHT_SELECT_FILE_WRITE":[]},"queue_capacity":22,"max_queue_bytes":4096,"discovery_interval_ms":250,"procfs_root":"/old-proc"}"#,
         );
         anchor(&(*h).shared);
         receive(&(*h).shared, 0, &evidence());
@@ -496,7 +506,7 @@ fn nonempty_queue_rejects_different_config_without_changing_lifecycle_or_data() 
         let state_before = (&(*h).shared).state.load(Ordering::Acquire);
         let rc = set_json(
             h,
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_READ"],"queue_capacity":33,"max_queue_bytes":8192,"discovery_interval_ms":500,"procfs_root":"/new-proc"}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_READ":[]},"queue_capacity":33,"max_queue_bytes":8192,"discovery_interval_ms":500,"procfs_root":"/new-proc"}"#,
         );
         assert_eq!(rc, -libc::EBUSY);
         assert_eq!(config_snapshot(h), life_before);
@@ -567,7 +577,7 @@ fn discovery_start_is_nonblocking_and_stop_interrupts_wait() {
         let dir = TestDir::new("running-config");
         let path = dir.config(
             "config.json",
-            r#"{"events":["AGENTSIGHT_SELECT_FILE_OPEN"],"procfs_root":"/nonexistent-agentsight-unit-proc","discovery_interval_ms":60000}"#,
+            r#"{"events":{"AGENTSIGHT_SELECT_FILE_OPEN":[]},"procfs_root":"/nonexistent-agentsight-unit-proc","discovery_interval_ms":60000}"#,
         );
         assert_eq!(agentsight_set_config(h, path.as_ptr()), 0);
         let before = config_snapshot(h);
@@ -594,6 +604,124 @@ fn discovery_start_is_nonblocking_and_stop_interrupts_wait() {
         assert_eq!(agentsight_start(h), 0);
         assert_eq!(agentsight_stop(h), 0);
         assert_eq!(config_snapshot(h), before);
+        assert_eq!(agentsight_free(h), 0);
+    }
+}
+
+#[test]
+fn blacklist_filters_all_nine_event_types_independently() {
+    unsafe {
+        let h = handle();
+        let s = &(*h).shared;
+        anchor(s);
+        let names = [
+            "FILE_OPEN", "FILE_WRITE", "FILE_RENAME", "EXEC", "FILE_DELETE",
+            "DIR_CREATE", "DIR_DELETE", "FILE_TRUNCATE", "FILE_READ",
+        ];
+        for (index, name) in names.iter().enumerate() {
+            let mut cfg: serde_json::Value =
+                serde_json::from_str(&selection_json(AGENTSIGHT_SELECT_ALL)).unwrap();
+            cfg["events"][EVENT_NAMES[index]] = serde_json::json!(["/ignore/", "**/other"]);
+            configure(h, &cfg.to_string());
+            for (i, event) in names.iter().enumerate() {
+                let mut v: serde_json::Value = serde_json::from_slice(&evidence()).unwrap();
+                v["event"] = (*event).into();
+                v["filepath"] = "/ignore/item".into();
+                v["source_path"] = "/ignore/old".into();
+                v["destination_path"] = "/dir/other".into();
+                v["filename"] = "/ignore/bin".into();
+                for errno in [0, 2, 13] {
+                    v["syscall_errno"] = errno.into();
+                    v["flags"] = (libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC).into();
+                    receive(s, 0, v.to_string().as_bytes());
+                    let mut out = ptr::null_mut();
+                    let n = agentsight_poll_events(h, &mut out, 1);
+                    assert_eq!(n, i32::from(index != i), "rule {name} on {event}");
+                    agentsight_free_event(out);
+                }
+            }
+        }
+        let stats = lock(&s.data).stats;
+        assert_eq!(stats.filtered_records, 27);
+        assert_eq!(stats.enqueued_events, 216);
+        assert_eq!(stats.delivered_events, 216);
+        assert_eq!(stats.invalid_records + stats.queue_dropped_events + stats.output_dropped_records, 0);
+        assert_eq!(agentsight_free(h), 0);
+    }
+}
+
+#[test]
+fn blacklist_requires_reliable_paths_and_ignores_command_arguments() {
+    unsafe {
+        let h = handle();
+        let s = &(*h).shared;
+        anchor(s);
+        configure(h, r#"{"events":{
+            "AGENTSIGHT_SELECT_FILE_RENAME":["/cache/","/tmp/"],
+            "AGENTSIGHT_SELECT_PROCESS_EXEC":["/cache/","**/*.sh"],
+            "AGENTSIGHT_SELECT_FILE_OPEN":["**"]
+        }}"#);
+        for (case, filtered) in [
+            (r#"{"event":"FILE_RENAME","source_path":"/cache/a","destination_path":"/tmp/b"}"#, true),
+            (r#"{"event":"FILE_RENAME","source_path":"/cache/a","destination_path":"/data/b"}"#, false),
+            (r#"{"event":"FILE_RENAME","source_path":"/data/a","destination_path":"/tmp/b"}"#, false),
+            (r#"{"event":"FILE_RENAME","source_path":"","destination_path":"/tmp/b"}"#, false),
+            (r#"{"event":"FILE_RENAME","source_path":"/cache/a","destination_path":"/tmp/b","source_path_truncated":true}"#, false),
+            (r#"{"event":"EXEC","filename":"/bin/bash","full_command":"bash /tmp/file.sh"}"#, false),
+            (r#"{"event":"EXEC","filename":"/cache/a","filename_truncated":true}"#, false),
+            (r#"{"event":"EXEC","filename":"/cache/a","command_truncated":true}"#, true),
+            (r#"{"event":"EXEC","filename":"/a/tool.sh","filename_truncated":false}"#, true),
+            (r#"{"event":"EXEC","filename":"","syscall_name":"execveat"}"#, false),
+            (r#"{"event":"FILE_OPEN","filepath_truncated":true,"filepath":"/a"}"#, false),
+            (r#"{"event":"FILE_OPEN","filepath":""}"#, false),
+            (r#"{"event":"FILE_OPEN"}"#, false),
+        ] {
+            let mut v: serde_json::Value = serde_json::from_str(case).unwrap();
+            let template: serde_json::Value = serde_json::from_slice(&evidence()).unwrap();
+            for key in ["agentsight_trace_id", "agentsight_parent_span_id", "agentsight_trace_flags", "timestamp"] {
+                v[key] = template[key].clone();
+            }
+            receive(s, 0, v.to_string().as_bytes());
+            let mut out = ptr::null_mut();
+            assert_eq!(agentsight_poll_events(h, &mut out, 1), i32::from(!filtered), "{case}");
+            agentsight_free_event(out);
+        }
+        assert_eq!(agentsight_free(h), 0);
+    }
+}
+
+#[test]
+fn blacklist_is_atomic_and_does_not_consume_queue_capacity_or_notify() {
+    unsafe {
+        let h = handle();
+        let s = &(*h).shared;
+        anchor(s);
+        let cfg = r#"{"events":{"AGENTSIGHT_SELECT_FILE_WRITE":["/test","/test","/**"]},"queue_capacity":1}"#;
+        configure(h, cfg);
+        let bad = r#"{"events":{"AGENTSIGHT_SELECT_FILE_WRITE":["/other","a**b"]}}"#;
+        assert_eq!(set_json(h, bad), -libc::EINVAL);
+        let mut msg = [0; 512];
+        assert_eq!(agentsight_get_last_error(h, msg.as_mut_ptr(), msg.len()), 0);
+        assert!(CStr::from_ptr(msg.as_ptr()).to_str().unwrap().contains("AGENTSIGHT_SELECT_FILE_WRITE[1]"));
+        receive(s, 0, &evidence());
+        let mut fd = libc::pollfd { fd: agentsight_get_eventfd(h), events: libc::POLLIN, revents: 0 };
+        assert_eq!(libc::poll(&mut fd, 1, 0), 0);
+        assert_eq!(lock(&s.data).bytes, 0);
+        let allowed = String::from_utf8(evidence()).unwrap().replace("/test", "test");
+        receive(s, 0, allowed.as_bytes());
+        assert_eq!(set_json(h, &selection_json(AGENTSIGHT_SELECT_FILE_WRITE)), -libc::EBUSY);
+        receive(s, 0, &evidence());
+        let stats = lock(&s.data).stats;
+        assert_eq!(stats.filtered_records, 2);
+        assert_eq!(stats.queue_dropped_events, 0);
+        assert_eq!(stats.enqueued_events, 1);
+        let mut event = ptr::null_mut();
+        assert_eq!(agentsight_poll_events(h, &mut event, 1), 1);
+        agentsight_free_event(event);
+        selected_config(h, AGENTSIGHT_SELECT_FILE_WRITE);
+        receive(s, 0, &evidence());
+        assert_eq!(agentsight_poll_events(h, &mut event, 1), 1);
+        agentsight_free_event(event);
         assert_eq!(agentsight_free(h), 0);
     }
 }

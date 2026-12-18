@@ -17,6 +17,7 @@ use std::{
 
 mod config;
 mod discovery;
+mod filter;
 mod supervisor;
 
 use config::{Config, config_from_path};
@@ -170,6 +171,7 @@ struct Data {
     capacity: usize,
     byte_limit: usize,
     event_mask: u64,
+    filters: Arc<filter::Filters>,
     stats: AgentsightStats,
     error: String,
     clock: Option<(u64, u64)>,
@@ -387,6 +389,11 @@ fn receive(shared: &Shared, kind: i32, bytes: &[u8]) {
         d.stats.invalid_records += 1;
         return;
     };
+    // Count each matching record once, before charging either queue limit.
+    if filter::excluded(&d.filters, event_type, &v) {
+        d.stats.filtered_records += 1;
+        return;
+    }
     let footprint = bytes.len() + 1 + size_of::<OwnedEvent>();
     if d.queue.len() >= d.capacity || footprint > d.byte_limit.saturating_sub(d.bytes) {
         d.stats.queue_dropped_events += 1;
@@ -513,6 +520,7 @@ pub unsafe extern "C" fn agentsight_init(out: *mut *mut AgentsightHandle) -> i32
                     capacity: 1024,
                     byte_limit: 16 * 1024 * 1024,
                     event_mask: AGENTSIGHT_SELECT_DEFAULT,
+                    filters: Arc::default(),
                     stats: AgentsightStats::default(),
                     error: String::new(),
                     clock: None,
@@ -553,6 +561,7 @@ pub unsafe extern "C" fn agentsight_set_config(
             d.capacity = cfg.capacity;
             d.byte_limit = cfg.bytes;
             d.event_mask = cfg.event_mask;
+            d.filters = Arc::clone(&cfg.filters);
             life.config = Some(cfg);
             h.shared
                 .state

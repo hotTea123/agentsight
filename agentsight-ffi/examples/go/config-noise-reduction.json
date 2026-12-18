@@ -1,0 +1,51 @@
+{
+  "events": {
+    "AGENTSIGHT_SELECT_FILE_OPEN": [
+      "/lib/",
+      "/lib64/",
+      "/usr/lib/",
+      "/usr/lib64/",
+      "/usr/share/locale/",
+      "/etc/ld.so.cache",
+      "/etc/localtime",
+      "/etc/timezone",
+      "/etc/locale.conf",
+      "/sys/devices/system/cpu/online",
+      "**/__pycache__/**",
+      "**/site-packages/**",
+      "**/dist-packages/**",
+      "**/pyvenv.cfg",
+      "/dev/null",
+      "/dev/zero",
+      "/dev/urandom",
+      "/dev/random"
+    ],
+    "AGENTSIGHT_SELECT_FILE_READ": [
+      "/lib/",
+      "/lib64/",
+      "/usr/lib/",
+      "/usr/lib64/",
+      "/usr/share/locale/",
+      "/etc/ld.so.cache",
+      "/etc/localtime",
+      "/etc/timezone",
+      "/etc/locale.conf",
+      "/sys/devices/system/cpu/online",
+      "**/__pycache__/**",
+      "**/site-packages/**",
+      "**/dist-packages/**",
+      "**/pyvenv.cfg",
+      "/dev/null",
+      "/dev/zero",
+      "/dev/urandom",
+      "/dev/random"
+    ],
+    "AGENTSIGHT_SELECT_FILE_WRITE": [],
+    "AGENTSIGHT_SELECT_FILE_RENAME": [],
+    "AGENTSIGHT_SELECT_PROCESS_EXEC": [],
+    "AGENTSIGHT_SELECT_FILE_DELETE": [],
+    "AGENTSIGHT_SELECT_DIR_CREATE": [],
+    "AGENTSIGHT_SELECT_DIR_DELETE": [],
+    "AGENTSIGHT_SELECT_FILE_TRUNCATE": []
+  }
+}

@@ -196,8 +196,8 @@ os.execv('/bin/sh',['sh','-c','printf later > later'])
 
     child = None
     cfg = args.workdir / "capture-config.json"
-    save(cfg, dict(discovery_interval_ms=100, events=["AGENTSIGHT_SELECT_" + k for k in
-                                                      ("FILE_READ", "FILE_WRITE", "PROCESS_EXEC")]))
+    save(cfg, dict(discovery_interval_ms=100, events={"AGENTSIGHT_SELECT_" + k: [] for k in
+                                                      ("FILE_READ", "FILE_WRITE", "PROCESS_EXEC")}))
     log = args.workdir / "capture.jsonl"
     try:
         with log.open("w") as out:

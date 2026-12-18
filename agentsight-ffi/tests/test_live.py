@@ -139,9 +139,10 @@ def run(args, mode, host_first=False):
     (work / "config").mkdir()
     (work / "input.txt").write_text("real span-enhancement FFI acceptance\n")
     capture_config = work / "capture-config.json"
-    save(capture_config, {"events": ["AGENTSIGHT_SELECT_FILE_OPEN", "AGENTSIGHT_SELECT_FILE_WRITE",
+    save(capture_config, {"events": {name: [] for name in (
+        "AGENTSIGHT_SELECT_FILE_OPEN", "AGENTSIGHT_SELECT_FILE_WRITE",
         "AGENTSIGHT_SELECT_FILE_RENAME", "AGENTSIGHT_SELECT_PROCESS_EXEC", "AGENTSIGHT_SELECT_FILE_DELETE",
-        "AGENTSIGHT_SELECT_DIR_CREATE", "AGENTSIGHT_SELECT_DIR_DELETE", "AGENTSIGHT_SELECT_FILE_TRUNCATE"],
+        "AGENTSIGHT_SELECT_DIR_CREATE", "AGENTSIGHT_SELECT_DIR_DELETE", "AGENTSIGHT_SELECT_FILE_TRUNCATE")},
         "discovery_interval_ms": 100})
     save(work / "config/config.yaml", {
         "agent_observability": {"enabled": True, "service_name": "agentsight-ffi-acceptance"},
