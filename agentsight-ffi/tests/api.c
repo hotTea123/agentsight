@@ -27,7 +27,7 @@ int main(int argc, char **argv)
     assert(!dlsym(library, "bpf_object__open"));
     assert(!dlsym(library, "as_core_target_changed"));
     assert(!dlsym(library, "as_inspect_elf"));
-    assert(AGENTSIGHT_ABI_VERSION == 4);
+    assert(AGENTSIGHT_ABI_VERSION == 5);
     assert(agentsight_abi_version() == AGENTSIGHT_ABI_VERSION);
     struct sigaction before, after;
     struct rlimit limit_before, limit_after;

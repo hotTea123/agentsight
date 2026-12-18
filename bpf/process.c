@@ -94,6 +94,7 @@ static struct env {
 	unsigned long long python_context_run_offset;
 	unsigned python_symbol_mask;
 	bool marker_switches;
+	bool marker_resource;
 	char cgroup_filter_path[256];
 	bool cgroup_filter_enabled;
 	bool cgroup_filter_children;
@@ -618,6 +619,7 @@ static void configure_optional_programs(struct process_bpf *skel)
 	SET_AUTOLOAD(trace_cow_fault, env.trace_cow);
 
 	bool runtime_probes = env.trace_python_async_context && !env.marker_switches;
+	SET_AUTOLOAD(python_tool_resource, env.marker_resource);
 	SET_AUTOLOAD(python_tool_context_switch, env.marker_switches);
 	SET_AUTOLOAD(python_task_step_enter, runtime_probes);
 	SET_AUTOLOAD(python_task_step_exit, runtime_probes);
@@ -629,6 +631,7 @@ static void configure_optional_programs(struct process_bpf *skel)
 	SET_AUTOLOAD(python_tool_context_bind, env.trace_python_async_context);
 	SET_AUTOLOAD(python_tool_context_unbind, env.trace_python_async_context);
 	if (env.trace_python_async_context) {
+		bpf_program__set_autoattach(skel->progs.python_tool_resource, false);
 		bpf_program__set_autoattach(skel->progs.python_tool_context_switch, false);
 		bpf_program__set_autoattach(skel->progs.python_task_step_enter, false);
 		bpf_program__set_autoattach(skel->progs.python_task_step_exit, false);
@@ -722,35 +725,31 @@ static int attach_python_async_uprobes(struct process_bpf *skel)
 
 #undef ATTACH_PYTHON_UPROBE
 
-#define ATTACH_MARKER_UPROBE(link_name, program_name, symbol_name) do { \
+#define ATTACH_MARKER_UPROBE(program_name, symbol_name, required) do { \
 		LIBBPF_OPTS(bpf_uprobe_opts, marker_opts, \
 			.func_name = symbol_name, .retprobe = false); \
-		skel->links.link_name = bpf_program__attach_uprobe_opts( \
+		skel->links.program_name = bpf_program__attach_uprobe_opts( \
 			skel->progs.program_name, attach_pid, env.python_marker_library, 0, \
 			&marker_opts); \
-		link_error = libbpf_get_error(skel->links.link_name); \
+		link_error = libbpf_get_error(skel->links.program_name); \
 		if (link_error) { \
-			skel->links.link_name = NULL; \
+			skel->links.program_name = NULL; \
 			as_output_diagnostic("Failed to attach %s at %s:%s: %s\n", \
 				#program_name, env.python_marker_library, symbol_name, \
 				strerror(-link_error)); \
-			return (int)link_error; \
+			if (required) \
+				return (int)link_error; \
 		} \
 	} while (0)
 
-	ATTACH_MARKER_UPROBE(
-		python_tool_context_bind,
-		python_tool_context_bind,
-		"agentsight_tool_context_bind");
-	ATTACH_MARKER_UPROBE(
-		python_tool_context_unbind,
-		python_tool_context_unbind,
-		"agentsight_tool_context_unbind");
-
-	if (env.marker_switches) {
-		ATTACH_MARKER_UPROBE(python_tool_context_switch, python_tool_context_switch,
-				     "agentsight_tool_context_switch");
+	if (env.marker_resource) {
+		ATTACH_MARKER_UPROBE(python_tool_resource, "agentsight_tool_resource", false);
+		env.marker_resource = skel->links.python_tool_resource != NULL;
 	}
+	ATTACH_MARKER_UPROBE(python_tool_context_bind, "agentsight_tool_context_bind", true);
+	ATTACH_MARKER_UPROBE(python_tool_context_unbind, "agentsight_tool_context_unbind", true);
+	if (env.marker_switches)
+		ATTACH_MARKER_UPROBE(python_tool_context_switch, "agentsight_tool_context_switch", true);
 
 #undef ATTACH_MARKER_UPROBE
 	return 0;
@@ -1617,6 +1616,7 @@ int as_core_open(const struct as_core_config *cfg, as_core_output_fn output, voi
 		return -EINVAL;
 	memset(&env, 0, sizeof(env));
 	env.marker_switches = marker_switches;
+	env.marker_resource = marker_switches && cfg->marker_resource;
 	as_procfs_root = cfg->procfs_root ? cfg->procfs_root : "/proc";
 	as_output_set_sink(output, context);
 	/* libbpf is statically linked with hidden symbols, not the host's instance.
@@ -1659,6 +1659,17 @@ int as_core_open(const struct as_core_config *cfg, as_core_output_fn output, voi
 int as_core_poll(int timeout_ms, int wake_fd)
 {
 	return active_rb ? core_poll(timeout_ms, wake_fd) : -EINVAL;
+}
+
+/* Called synchronously from the output callback, including the final drain. */
+int as_core_resource(void *out, size_t size)
+{
+	uint32_t zero = 0;
+	if (!active_skel || !env.marker_resource ||
+	    !out || size != sizeof(struct marker_resource))
+		return -EINVAL;
+	return bpf_map_lookup_elem(bpf_map__fd(active_skel->maps.worker_resource),
+				   &zero, out) == 0 ? 0 : -errno;
 }
 
 int as_core_target_changed(void)

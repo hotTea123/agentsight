@@ -3,7 +3,7 @@
 
 use std::{
     collections::VecDeque,
-    ffi::{CString, c_char, c_void},
+    ffi::{CStr, CString, c_char, c_void},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     panic::{AssertUnwindSafe, catch_unwind},
     ptr,
@@ -22,7 +22,7 @@ mod supervisor;
 
 use config::{Config, config_from_path};
 
-pub const AGENTSIGHT_ABI_VERSION: u32 = 4;
+pub const AGENTSIGHT_ABI_VERSION: u32 = 5;
 pub const AGENTSIGHT_EVENT_FILE_OPEN: u32 = 1;
 pub const AGENTSIGHT_EVENT_FILE_WRITE: u32 = 2;
 pub const AGENTSIGHT_EVENT_FILE_RENAME: u32 = 3;
@@ -66,7 +66,7 @@ pub const AGENTSIGHT_STATS_AGG_OVERFLOW: u32 = 2;
 pub const AGENTSIGHT_STATS_KERNEL_RING: u32 = 4;
 
 /// Immutable owned event. Release exactly once with agentsight_free_event.
-/// IDs are bytes in network order, NOT strings. JSON retains operation details.
+/// trace_id and parent_span_id are network-order byte arrays. JSON retains operation details.
 #[repr(C)]
 pub struct AgentsightEvent {
     pub struct_size: u32,
@@ -91,6 +91,10 @@ pub struct AgentsightEvent {
     /// Excludes trailing NUL. Valid until free_event, including after handle free.
     pub payload_json_len: u32,
     pub reserved: u32,
+    /// gen_ai.resource.id. Nullable, read-only NUL-terminated UTF-8 until free_event.
+    pub resource_id: *const c_char,
+    /// gen_ai.resource.type. Same ownership as resource_id. Copy before free_event.
+    pub resource_type: *const c_char,
 }
 
 /// Cumulative per handle, including across stop/start. Gauges reflect now.
@@ -142,6 +146,7 @@ struct CoreConfig {
     context_copy_offset: u64,
     context_run_offset: u64,
     symbol_mask: u32,
+    marker_resource: u32,
     procfs_root: *const c_char,
     event_mask: u64,
 }
@@ -154,14 +159,30 @@ unsafe extern "C" {
     fn as_core_poll(timeout_ms: i32, wake_fd: i32) -> i32;
     fn as_core_close();
     fn as_core_target_changed() -> i32;
+    fn as_core_resource(out: *mut WorkerResource, size: usize) -> i32;
+}
+
+// Mirrors marker_resource in process.h. The C side checks the buffer size.
+#[repr(C)]
+struct WorkerResource {
+    id: [u8; 257],
+    kind: [u8; 65],
+}
+
+fn resource_ptr(bytes: &[u8]) -> *const c_char {
+    CStr::from_bytes_until_nul(bytes)
+        .ok()
+        .filter(|s| !s.is_empty() && s.to_str().is_ok())
+        .map_or(ptr::null(), CStr::as_ptr)
 }
 
 #[repr(C)]
 struct OwnedEvent {
     public: AgentsightEvent,
     _payload: CString,
+    _resource: Option<Arc<WorkerResource>>,
 }
-// payload_json points into the owned CString's stable heap allocation. All
+// Pointers refer to immutable storage owned by the CString and Arc. All
 // access is immutable until the sole owner frees it; transfer uses the queue lock.
 unsafe impl Send for OwnedEvent {}
 
@@ -175,6 +196,8 @@ struct Data {
     stats: AgentsightStats,
     error: String,
     clock: Option<(u64, u64)>,
+    resource: Option<Arc<WorkerResource>>,
+    resource_pending: bool,
 }
 
 struct Shared {
@@ -406,6 +429,19 @@ fn receive(shared: &Shared, kind: i32, bytes: &[u8]) {
             return;
         }
     };
+    if d.resource_pending {
+        // Only the core's serialized callback reads the map. A missing entry
+        // may still arrive on a later bind (e.g. during collector startup).
+        let mut raw = WorkerResource {
+            id: [0; 257],
+            kind: [0; 65],
+        };
+        let rc = unsafe { as_core_resource(&mut raw, size_of::<WorkerResource>()) };
+        if rc == 0 {
+            d.resource = Some(Arc::new(raw));
+        }
+        d.resource_pending = rc == -libc::ENOENT || rc == -libc::EINTR;
+    }
     let event = Box::new(OwnedEvent {
         public: AgentsightEvent {
             struct_size: size_of::<AgentsightEvent>() as u32,
@@ -422,8 +458,17 @@ fn receive(shared: &Shared, kind: i32, bytes: &[u8]) {
             payload_json: payload.as_ptr(),
             payload_json_len: bytes.len() as u32,
             reserved: 0,
+            resource_id: d
+                .resource
+                .as_ref()
+                .map_or(ptr::null(), |r| resource_ptr(&r.id)),
+            resource_type: d
+                .resource
+                .as_ref()
+                .map_or(ptr::null(), |r| resource_ptr(&r.kind)),
         },
         _payload: payload,
+        _resource: d.resource.clone(),
     });
     let empty = d.queue.is_empty();
     d.bytes += footprint;
@@ -524,6 +569,8 @@ pub unsafe extern "C" fn agentsight_init(out: *mut *mut AgentsightHandle) -> i32
                     stats: AgentsightStats::default(),
                     error: String::new(),
                     clock: None,
+                    resource: None,
+                    resource_pending: false,
                 }),
                 state: AtomicU32::new(AGENTSIGHT_STATE_INITIALIZED),
                 stop: AtomicBool::new(false),

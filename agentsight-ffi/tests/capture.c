@@ -19,6 +19,23 @@ static void check(AgentsightHandle *h, int rc)
     }
 }
 
+static void json_string(const char *s)
+{
+    if (!s) {
+        fputs("null", stdout);
+        return;
+    }
+    putchar('"');
+    for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+        if (*p < 0x20) printf("\\u%04x", *p);
+        else {
+            if (*p == '"' || *p == '\\') putchar('\\');
+            putchar(*p);
+        }
+    }
+    putchar('"');
+}
+
 static void drain(AgentsightHandle *h)
 {
     for (;;) {
@@ -36,7 +53,11 @@ static void drain(AgentsightHandle *h)
             for (unsigned j = 0; j < 16; j++) printf("%02x", e->trace_id[j]);
             printf("\",\"parent_span_id\":\"");
             for (unsigned j = 0; j < 8; j++) printf("%02x", e->parent_span_id[j]);
-            printf("\",\"payload\":%.*s}\n", (int)e->payload_json_len, e->payload_json);
+            printf("\",\"resource_id\":");
+            json_string(e->resource_id);
+            printf(",\"resource_type\":");
+            json_string(e->resource_type);
+            printf(",\"payload\":%.*s}\n", (int)e->payload_json_len, e->payload_json);
             agentsight_free_event(events[i]);
         }
         fflush(stdout);
@@ -46,7 +67,7 @@ static void drain(AgentsightHandle *h)
 int main(int argc, char **argv)
 {
     assert(argc == 2);
-    assert(AGENTSIGHT_ABI_VERSION == 4);
+    assert(AGENTSIGHT_ABI_VERSION == 5);
     assert(agentsight_abi_version() == AGENTSIGHT_ABI_VERSION);
     AgentsightHandle *h = NULL;
     check(h, agentsight_init(&h));

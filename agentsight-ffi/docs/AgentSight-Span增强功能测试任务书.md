@@ -11,7 +11,7 @@
 ```text
 JiuwenSwarm Worker 内的真实请求
   ├─ Jiuwen 正式工具 span → AgentArts 探针 → 原始 Trace 的本地导出记录
-  └─ AgentArts 探针 → libagentsight_tool_marker.so（bind / switch / unbind）
+  └─ AgentArts 探针 → libagentsight_tool_marker.so（资源声明 / bind / switch / unbind）
        → eBPF 捕获工具上下文及系统调用 → libagentsight.so
        → ICAgent 读取、转换 → 上报前日志  [本轮截止]
 ```
@@ -53,7 +53,7 @@ JiuwenSwarm Worker 内的真实请求
 
 1. 记录机器代号、时区、系统、内核、架构、运行中 Worker 的 Python 解释器与版本、事件循环、JiuwenSwarm、实际导入的 openjiuwen、探针包与加载路径、ICAgent 版本。仅从可读取的进程、包元数据和日志取证。源码目录版本与运行包不同要并列。不要用当前 shell 的 python 代替 Worker 版本。
 2. 记录 Worker 和 ICAgent 的 PID、进程启动标识、实际映射库路径及可读文件的 SHA-256，优先用各自的 `/proc/<pid>/maps` 和加载日志。记录配置中已开启的事件集合及四个可选参数。保护其他敏感配置。确认未出现其他独立采集目标，遇到多目标只记录环境不满足，勿停止其他进程。
-3. 本轮要求使用支持对象格式 `events` 的 AgentSight 构建。旧数组版和新版的 ABI 均可为 4，须核实实际库与配置配套。其他组件参考为AgentArts 探针 `span_enhance@99ca631`，JiuwenSwarm `f5eab0ed6`。其依赖指定 agent-core `eabf25530`，另有本地开发版 `db5528fbf`。均不能代替目标机实际版本。参考协议为采集库 ABI 4、事件 schema 3、marker ABI 2。差异写进报告，不能擅自升级，不得按 schema 3 解释未知版本的时间。
+3. 本轮要求使用支持对象格式 `events` 的 AgentSight 构建。资源字段验收要求采集库和 ICAgent 头文件均为 ABI 5，AgentArts 探针与 marker 支持 `agentsight_tool_resource`。其他组件参考为JiuwenSwarm `f5eab0ed6`。其依赖指定 agent-core `eabf25530`，另有本地开发版 `db5528fbf`。均不能代替目标机实际版本。参考协议为采集库 ABI 5、事件 schema 3、marker ABI 2。差异写进报告，不能擅自升级，不得按 schema 3 解释未知版本的时间。
 4. 探针在 Worker 内加载 marker。参考开关为 `agentsight_tool_enhancement_enabled`、`agentsight_marker_library`，后者使用绝对路径。ICAgent 加载采集库，向 `agentsight_set_config` 传入绝对 JSON 路径。按目标机实际发行包确认开关入口，禁止为核对版本另起一个加载 marker 的候选业务进程。
 5. 先查实际日志来源。历史线索为 `/var/ICAgent/oss.icAgent.trace` 和 Worker 账号家目录下的 `.jiuwenswarm/logs/start_console.log`，以本机为准。记录日志时区、精度、轮转方式、采样、截断、过滤、是否重复打印、是否可读原始工具上下文。区分运行状态日志、库事件日志、转换后待上报日志，记录每个字段来自哪个阶段。
 
@@ -81,10 +81,13 @@ JiuwenSwarm Worker 内的真实请求
 |---|---|
 | 业务基准 | 原始工具 span、操作前后时间、实际调用次数、路径、返回值、错误码、字节、进程和任务。可控工具精确断言，现有工具仅核对有独立依据的值 |
 | ICAgent 上报前 | 用户确认可见 spanid、traceid、event type、pid、tid、payload。按实际日志识别大小写、格式、转义和阶段。未承诺有接收时间、子 span ID、OTel 状态或统计值 |
+| Worker 资源 | 九类事件均核对 `resource_id`、`resource_type` 或已转换的 `gen_ai.resource.id`、`gen_ai.resource.type`，与 Worker 启动时的 `agent_resource_id`、`resource_type` 对照。两项位于公共事件，payload 无此字段是预期行为。上报前日志不可见时，这两项记未验证 |
 | 关联键 | 库事件的 `trace_id`、`parent_span_id` 表示原 trace 与工具 ID。payload 常含 `agentsight_trace_id`、`agentsight_parent_span_id`、`agentsight_trace_flags`、`agentsight_correlation_source`。正式工具 ID 与新增强 span ID 必须区分 |
 | ID 解释 | 将 trace 和 span 分别按 32、16 位十六进制规范化，保留前导零。用两次有独立工具 ID 的样例判明日志 `spanid` 所指对象。若它是父 ID，不能据此验证子 ID 唯一性。若为子 ID，需另找父 ID。只在角色明确时验证新 ID 非零、独立且未复用 |
 | 时间和状态 | 优先保存 `wall_time_ns`、`duration_ns`、阶段时间及最终待发状态字段。payload 的 `timestamp` 和 `first_timestamp_ns/last_timestamp_ns` 为单调时钟。库的 `outcome` 不能证明转换后的 OTel 状态为 OK/ERROR |
 | 诊断 | 从已有 ICAgent 日志提取目标状态、有效配置、投递及丢弃统计、marker 加载与原始 Trace 导出情况。缺少原始工具记录或转换后字段，仅对应检查记未验证，不能一概判整个链路正确 |
+
+核对资源时包含子进程和延迟交付事件。ID 缺失时不补值，类型未配置时新版探针使用 `agent`。旧 ABI 2 marker 缺少入口时两项均为空，仍可交付关联事件。仅在已授权的重启或兼容性用例中更换 Worker 或 marker，按正式工具 ID 确认旧事件未带上新的资源。不得采集凭证。
 
 每个用例开始前保存日志文件标识与偏移，结束后增量读取并处理轮转、跨行、嵌套或二次转义 JSON。保留脱敏原文定位、解析前后字段和阶段映射。数值用无损整数解析，尤其是 Unix 纳秒，禁止先转双精度浮点。JSON 截断、采样、日志轮转缺口、行数上限都要说明。相同事件在不同日志阶段的重复打印要分别标识，不能靠整行相同就去重，也不能把两个阶段算作两条事件。
 

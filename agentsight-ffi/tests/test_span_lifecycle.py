@@ -29,7 +29,7 @@ async def exercise(args):
     from openjiuwen.extensions.observability.span_context import get_current_tool_span
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-    processor = AgentSightSpanProcessor(str(args.marker))
+    processor = AgentSightSpanProcessor(str(args.marker), resource_id="")
     assert processor.available
     exporter = InMemorySpanExporter()
     init_observability(ObservabilityConfig(service_name="span-lifecycle", backend="otlp"),
@@ -260,6 +260,7 @@ def verify(log, tools, bounds, expected_argv):
     by_id = {(v["trace"], v["parent"]): k for k, v in tools.items()}
     groups = {name: [] for name in tools}
     for r in records:
+        assert r["resource_id"] is None and r["resource_type"] == "agent"
         p = r["payload"]
         assert r["timestamp_ns"] == p["timestamp"] and r["duration_ns"] == p["duration_ns"] > 0, r
         assert p["agentsight_trace_id"] == r["trace_id"] and p["agentsight_parent_span_id"] == r["parent_span_id"]

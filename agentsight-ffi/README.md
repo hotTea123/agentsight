@@ -27,11 +27,11 @@ ICAgent 等宿主完成。本分支不再保留独立 collector 的增强参数�
 上游原有的独立采集、分析和 OTLP 功能保留，但不作为本动态库增强链路的一部分。
 
 `bpf/process.c`、关联字段 JSON 序列化和进程内输出适配器仍由动态库使用，
-不能作为独立模式代码一并删除。本版公共库 ABI v4、事件 schema v3，业务 marker 升级到 ABI v2。
+不能作为独立模式代码一并删除。本版公共库 ABI v5、事件 schema v3，业务 marker 保持 ABI v2。
 read/write保留聚合：时间条使用首次入口至末次返回的覆盖时长；属性分别输出
 `agentsight.elapsed_time_with_gaps_ns`（含调用间隔）与`agentsight.syscall_time_sum_ns`
 （逐次调用耗时之和，不含调用间隔）。ICAgent需同步适配schema 3，不是仅替换库。
-当前验证范围以随包实施、独立复验与评审报告为准；历史结果不代表 ABI v4 本轮实测，真实 ICAgent 联调尚未完成。
+当前验证范围以随包实施、独立复验与评审报告为准；历史结果不代表 ABI v5 本轮实测，真实 ICAgent 联调尚未完成。
 
 ## 交付与构建
 
@@ -95,7 +95,7 @@ free 会先 stop 并丢弃尚未取出的队列数据；已取出的事件独立
 
 - init/start/stop/config 由库同步；推荐宿主串行管理生命周期，单消费者读取事件。
 - free 不得与任何使用同一 handle 的调用并发；free_event 不得与使用该事件并发。
-- 入口检查NULL/长度/路径/配置，但不能验证任意伪造指针、悬空指针或double-free；旧struct指针不是ABI v4受支持输入。
+- 入口检查NULL/长度/路径/配置，但不能验证任意伪造指针、悬空指针或double-free；旧struct指针不是ABI v5受支持输入。
 - fork 后继承的句柄拒绝调用；库曾初始化后，子进程必须 exec 才可重新使用该库。
 - 不修改宿主 SIGINT/SIGTERM 处理、不重定向 stdout/stderr、不自动 sudo，不提高
   RLIMIT_MEMLOCK。缺权限或缺运行库应由宿主处理，降级为增强缺失。
@@ -107,10 +107,10 @@ free 会先 stop 并丢弃尚未取出的队列数据；已取出的事件独立
 - Go不应把Go字符串/切片或未固定的Go指针留给后台线程。config_path用C.CString传入后可立即释放；
   JSON文件在set_config返回后可改删；poll输出指针数组使用C.malloc；事件内容复制到Go后释放。
 
-## ABI v4 JSON配置与自动发现
+## ABI v5 JSON配置与自动发现
 
 本版移除公开`AgentsightConfig`，`agentsight_set_config`只接受JSON文件绝对路径。
-**必须先确认库和配套头文件均为ABI v4并重新编译宿主**；不要尝试旧struct指针调用。
+**必须先确认库和配套头文件均为ABI v5并重新编译宿主**；不要尝试旧struct指针调用。
 不再由ICAgent提供PID、Python路径、marker路径、四个偏移、struct_size/abi_version/event_mask。
 
 JSON顶层只允许`events`、`queue_capacity`、`max_queue_bytes`、`discovery_interval_ms`、`procfs_root`。
@@ -155,7 +155,7 @@ OPEN 和 READ 各配置相同的 18 条规则，其余七类不设过滤。规�
 回退 `/proc/PID/root`，仍必须核对设备号和 inode，无法确认就不挂载。
 
 新版接入将 AgentArts SDK、marker ABI v2 与采集库配套升级。业务端在创建工具前启用
-Jiuwen 观测和 AgentArts 注入，设置以下环境变量。ICAgent 的 JSON 配置和 C 接口保持不变。
+Jiuwen 观测和 AgentArts 注入，设置以下环境变量。ICAgent 的配置无需新增资源项，需同步 ABI v5 头文件并重新编译。
 
 ```sh
 export agentsight_tool_enhancement_enabled=true
@@ -163,7 +163,7 @@ export agentsight_marker_library=/opt/agentsight/lib/libagentsight_tool_marker.s
 ```
 
 - **MARKER=3**。采集库发现 `agentsight_tool_context_switch` 后，只挂载 marker 上的
-  bind、switch、unbind 以及所需的系统调用等探针。SDK 在标准 asyncio 的调度边界
+  bind、switch、unbind、可用时的 `agentsight_tool_resource` 以及所需的系统调用等探针。SDK 在标准 asyncio 的调度边界
   选择当前工具，eBPF 按所属进程、原 Task 和 span ID 精确查找绑定。
   该路径不需要 `_asyncio`、`libpython` 私有符号或 Build ID。
 - **旧 marker ABI v1**。兼容原来的 CPython 3.11 四符号解析（SYMBOLS=1）及双
@@ -196,6 +196,13 @@ delete/truncate/read、目录create/delete及进程exec事件。ID在产生时�
 JSON 保留 `agentsight_task_id`、`agentsight_bound_task_id`、
 `agentsight_correlation_source`、路径、聚合计数、字节数及已采到的 syscall 结果。
 不保证每个事件都有成功/失败结果：没有结果的操作不能被解释为已成功。
+
+九类事件共用 `AgentsightEvent` 末尾的 `resource_id` 和 `resource_type`，分别映射为
+`gen_ai.resource.id`、`gen_ai.resource.type`。值来自 Worker 的 `agent_resource_id` 和
+`resource_type`，不写入 `payload_json`。新版 SDK 在每次工具绑定前声明启动时的资源信息。
+每次挂载单独保存，已入队事件和子进程行为沿用原 Worker 的值。旧 ABI 2 marker 缺少可选入口、
+或探针未声明资源时，两项为 `NULL`。声明时 ID 缺失则为 `NULL`，类型未配置时由 SDK 默认使用 `agent`。
+两个指针只读，须在 `agentsight_free_event` 前判空并复制，见[接口说明](docs/01-动态库接口说明.md)。
 
 接入方需创建一个**新的证据子 span**，复用 trace ID，以 parent_span_id 作为父 span，
 分配新 span ID。不要重写、重新结束或重新上报已经结束的原 tool span。

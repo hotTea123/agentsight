@@ -12,6 +12,15 @@ AGENTSIGHT_MARKER_API uint32_t agentsight_tool_marker_abi_version(void)
 	return 2;
 }
 
+/* Optional ABI 2 extension. The worker repeats its fixed identity before bind
+ * so a collector that attaches later can observe it synchronously. */
+AGENTSIGHT_MARKER_API int agentsight_tool_resource(const char *id, const char *type)
+{
+	(void)id;
+	(void)type;
+	return 0;
+}
+
 AGENTSIGHT_MARKER_API int agentsight_tool_context_bind(
 	uint64_t task_id,
 	const unsigned char *trace_id,

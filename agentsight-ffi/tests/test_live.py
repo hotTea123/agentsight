@@ -150,6 +150,7 @@ def run(args, mode, host_first=False):
     })
     env = os.environ | {
         "PYTHONDONTWRITEBYTECODE": "1",
+        "agent_resource_id": work.name, "resource_type": "workflow",
         "agentsight_tool_enhancement_enabled": "false",
         "agentarts_agentops_otel_agent_apm_enable": "off",
         "JIUWENSWARM_DATA_DIR": str(work), "JIUWENSWARM_CONFIG_DIR": str(work / "config"),
@@ -205,6 +206,7 @@ def run(args, mode, host_first=False):
     sources = set()
     by_span = {}
     for event in events:
+        assert (event["resource_id"], event["resource_type"]) == (work.name, "workflow")
         key = (event["trace_id"], event["parent_span_id"])
         assert key in formal, event
         payload = event["payload"]

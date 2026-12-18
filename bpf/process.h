@@ -46,6 +46,12 @@ struct python_task_key {
 	unsigned long long task_id;
 };
 
+/* A spare byte lets the probe distinguish an exact fit from truncation. */
+struct marker_resource {
+	char id[257];
+	char type[65];
+};
+
 struct tool_span_context {
 	unsigned char trace_id[TRACE_ID_SIZE];
 	unsigned char span_id[SPAN_ID_SIZE];

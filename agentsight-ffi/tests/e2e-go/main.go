@@ -197,6 +197,15 @@ func convert(event *C.AgentsightEvent) (object, object, error) {
 	attributes := []object{attr("process.pid", json.Number(strconv.FormatUint(uint64(event.pid), 10))),
 		attr("thread.id", json.Number(strconv.FormatUint(uint64(event.tid), 10))), attr("agentsight.evidence.type", strings.Split(names[event.event_type], ".")[0]),
 		attr("agentsight.evidence.action", strings.Split(names[event.event_type], ".")[1])}
+	var resourceID, resourceType interface{}
+	if event.resource_id != nil {
+		resourceID = C.GoString(event.resource_id)
+		attributes = append(attributes, attr("gen_ai.resource.id", resourceID))
+	}
+	if event.resource_type != nil {
+		resourceType = C.GoString(event.resource_type)
+		attributes = append(attributes, attr("gen_ai.resource.type", resourceType))
+	}
 	for key, value := range payload {
 		mapped := map[string]string{"agentsight_task_id": "agentsight.task.id", "agentsight_bound_task_id": "agentsight.bound.task.id", "agentsight_correlation_source": "agentsight.correlation.source", "filepath": "file.path", "source_path": "file.source.path", "destination_path": "file.destination.path", "comm": "process.command"}[key]
 		if mapped == "" {
@@ -218,6 +227,7 @@ func convert(event *C.AgentsightEvent) (object, object, error) {
 		"startTimeUnixNano": strconv.FormatUint(start, 10), "endTimeUnixNano": strconv.FormatUint(end, 10),
 		"attributes": attributes, "status": object{"code": status}}
 	record := object{"record": "event", "event_type": uint32(event.event_type), "trace_id": traceID, "parent_span_id": parentID,
+		"resource_id": resourceID, "resource_type": resourceType,
 		"span_id": span["spanId"], "wall_time_ns": start, "duration_ns": uint64(event.duration_ns), "payload": payload}
 	return span, record, nil
 }
@@ -231,8 +241,8 @@ func run() (result error) {
 	if *config == "" || !filepath.IsAbs(*config) {
 		return fmt.Errorf("an absolute -config path is required")
 	}
-	if C.agentsight_abi_version() != 4 || C.agentsight_abi_version() != C.AGENTSIGHT_ABI_VERSION {
-		return fmt.Errorf("ABI v4 mismatch")
+	if C.agentsight_abi_version() != 5 || C.agentsight_abi_version() != C.AGENTSIGHT_ABI_VERSION {
+		return fmt.Errorf("ABI v5 mismatch")
 	}
 	var h *C.AgentsightHandle
 	if rc := C.agentsight_init(&h); rc != 0 {

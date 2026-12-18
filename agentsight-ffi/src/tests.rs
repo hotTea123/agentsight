@@ -168,6 +168,8 @@ fn event_ownership_and_snapshot() {
         let mut event = ptr::null_mut();
         assert_eq!(agentsight_poll_events(h, &mut event, 1), 1);
         assert_eq!((*event).wall_time_ns, 1010);
+        assert!((*event).resource_id.is_null());
+        assert!((*event).resource_type.is_null());
         assert_eq!(
             (*event).trace_id,
             hex_id::<16>(Some("12345678901234567890123456789012")).unwrap()
@@ -186,6 +188,45 @@ fn event_ownership_and_snapshot() {
         );
         agentsight_free_event(event);
     }
+}
+
+#[test]
+fn resource_snapshot_survives_worker_replacement_and_handle_free() {
+    unsafe {
+        let h = handle();
+        let s = &(*h).shared;
+        anchor(s);
+        for id in [b"old", b"new"] {
+            let mut raw = WorkerResource {
+                id: [0; 257],
+                kind: [0; 65],
+            };
+            raw.id[..3].copy_from_slice(id);
+            raw.kind[..5].copy_from_slice(b"agent");
+            lock(&s.data).resource = Some(Arc::new(raw));
+            receive(s, 0, &evidence());
+        }
+        lock(&s.data).resource = None;
+        receive(s, 0, &evidence());
+        let mut events = [ptr::null_mut(); 3];
+        assert_eq!(agentsight_poll_events(h, events.as_mut_ptr(), 3), 3);
+        assert_eq!(agentsight_free(h), 0);
+        for (event, id) in events.into_iter().zip(["old", "new", ""]) {
+            assert_eq!((*event).struct_size as usize, size_of::<AgentsightEvent>());
+            assert_eq!(CStr::from_ptr((*event).payload_json).to_bytes(), evidence());
+            if id.is_empty() {
+                assert!((*event).resource_id.is_null());
+                assert!((*event).resource_type.is_null());
+            } else {
+                assert_eq!(CStr::from_ptr((*event).resource_id).to_bytes(), id.as_bytes());
+                assert_eq!(CStr::from_ptr((*event).resource_type).to_bytes(), b"agent");
+            }
+            agentsight_free_event(event);
+        }
+    }
+    assert!(resource_ptr(b"\xff\0").is_null());
+    assert!(resource_ptr(b"missing terminator").is_null());
+    assert!(resource_ptr(b"\0").is_null());
 }
 
 #[test]

@@ -1,8 +1,13 @@
 #include "agentsight.h"
 #include <cstddef>
 #include <type_traits>
-static_assert(AGENTSIGHT_ABI_VERSION == 4);
-static_assert(sizeof(AgentsightEvent) == 88);
+static_assert(AGENTSIGHT_ABI_VERSION == 5);
+static_assert(sizeof(AgentsightEvent) == 104);
+static_assert(offsetof(AgentsightEvent, reserved) == 84);
+static_assert(offsetof(AgentsightEvent, resource_id) == 88);
+static_assert(offsetof(AgentsightEvent, resource_type) == 96);
+static_assert(std::is_same_v<decltype(AgentsightEvent::resource_id), const char *>);
+static_assert(std::is_same_v<decltype(AgentsightEvent::resource_type), const char *>);
 static_assert(sizeof(AgentsightStats) == 192);
 static_assert(offsetof(AgentsightEvent, trace_id) == 48);
 static_assert(offsetof(AgentsightEvent, payload_json) == 72);

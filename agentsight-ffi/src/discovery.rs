@@ -14,6 +14,7 @@ use std::{
 
 const MARKER: &str = "libagentsight_tool_marker.so";
 const MARKER_SWITCH: u32 = 1 << 7;
+const MARKER_RESOURCE: u32 = 1 << 8;
 const MAX_PROC_BYTES: u64 = 4 * 1024 * 1024;
 const KNOWN_PYTHON: &str = "d190c32fa97c85641233f1a813582deecb960b8c";
 const KNOWN_ASYNCIO: &str = "1007e17e3911f3b90839a8823bc3228925b817d0";
@@ -217,6 +218,7 @@ impl Target {
                 method: super::AGENTSIGHT_ADAPT_MARKER,
                 offsets: [0; 4],
                 symbol_mask: 0,
+                marker_resource: marker.symbols & MARKER_RESOURCE != 0,
             });
         }
         let [module, python] = self
@@ -279,6 +281,7 @@ fn build_id(info: &ElfInfo) -> &str {
 pub(super) struct Adaptation {
     pub offsets: [u64; 4],
     pub symbol_mask: u32,
+    pub marker_resource: bool,
     pub method: u32,
 }
 fn select_adaptation(asyncio: &ElfInfo, runtime: &ElfInfo) -> Result<Adaptation, String> {
@@ -295,6 +298,7 @@ fn select_adaptation(asyncio: &ElfInfo, runtime: &ElfInfo) -> Result<Adaptation,
         return Ok(Adaptation {
             offsets: [0; 4],
             symbol_mask,
+            marker_resource: false,
             method: 1,
         });
     }
@@ -306,6 +310,7 @@ fn select_adaptation(asyncio: &ElfInfo, runtime: &ElfInfo) -> Result<Adaptation,
         return Ok(Adaptation {
             offsets: KNOWN_OFFSETS,
             symbol_mask,
+            marker_resource: false,
             method: 2,
         });
     }

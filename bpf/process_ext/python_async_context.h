@@ -379,6 +379,43 @@ static __always_inline void propagate_python_context_to_child(u32 child_pid)
 	}
 }
 
+/* Each attachment has its own map. Descendants inherit the root identity
+ * even when their events are drained after the worker has exited. */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 1);
+	__type(key, u32);
+	__type(value, struct marker_resource);
+} worker_resource SEC(".maps");
+
+SEC("uprobe")
+int BPF_UPROBE(python_tool_resource, const char *id, const char *type)
+{
+	u32 zero = 0;
+	if (!marker_switches || !python_context_enabled() ||
+	    (bpf_get_current_pid_tgid() >> 32) != python_target_pid ||
+	    bpf_map_lookup_elem(&worker_resource, &zero))
+		return 0;
+
+	struct marker_resource resource = {};
+	if (id) {
+		long n = bpf_probe_read_user_str(resource.id, sizeof(resource.id), id);
+		if (n <= 0)
+			return 0; /* A later bind can retry a transient read failure. */
+		if (n >= sizeof(resource.id))
+			resource.id[0] = 0;
+	}
+	if (type) {
+		long n = bpf_probe_read_user_str(resource.type, sizeof(resource.type), type);
+		if (n <= 0)
+			return 0;
+		if (n >= sizeof(resource.type))
+			resource.type[0] = 0;
+	}
+	bpf_map_update_elem(&worker_resource, &zero, &resource, BPF_NOEXIST);
+	return 0;
+}
+
 SEC("uprobe")
 int BPF_UPROBE(
 	python_tool_context_bind,

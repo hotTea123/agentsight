@@ -142,10 +142,17 @@ pub(super) fn run(s: &Arc<Shared>, cfg: &Config, ready: &mpsc::SyncSender<i32>) 
                         context_copy_offset: adaptation.offsets[2],
                         context_run_offset: adaptation.offsets[3],
                         symbol_mask: adaptation.symbol_mask,
+                        marker_resource: u32::from(adaptation.marker_resource),
                         procfs_root: cfg.procfs_root.as_ptr(),
                         event_mask: cfg.event_mask,
                     };
-                    lock(&s.data).stats.attach_attempts += 1;
+                    // detach() has drained the previous core. Queued events retain its Arc.
+                    {
+                        let mut d = lock(&s.data);
+                        d.resource = None;
+                        d.resource_pending = adaptation.marker_resource;
+                        d.stats.attach_attempts += 1;
+                    }
                     let guard = CoreGuard;
                     let rc =
                         unsafe { as_core_open(&raw, core_output, Arc::as_ptr(s) as *mut c_void) };

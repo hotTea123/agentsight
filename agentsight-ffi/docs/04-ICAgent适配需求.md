@@ -51,7 +51,8 @@ ICAgent加载libagentsight，消费已关联的系统证据，生成原始工具
 
 ### R02：配置与单实例管理
 
-- 调用前确认库和头文件均为ABI v4，识别schema v3；不得沿用旧AgentsightConfig指针调用。
+- 使用 ABI v5 的 `agentsight.h` 重新编译宿主，启动时检查 `agentsight_abi_version() == 5`。
+  事件仍使用 schema v3。不要将旧的 `AgentsightConfig` 指针传给 `agentsight_set_config`。
 - 只向`agentsight_set_config`传JSON文件绝对路径，不填struct_size/abi_version/event_mask。
 - 部署时同时更新库和配置。`events` 必须是非空对象，每个完整事件名对应独立的路径黑名单数组。
   未列出的事件关闭，`[]` 开启且不过滤。旧版数组、未知字段、重复键、非法规则及显式 null 均拒绝。
@@ -124,7 +125,12 @@ schema 3读写聚合的开始为首次调用入口、结束为末次返回。具
 
 ### R06：业务身份、资源与租户路由
 
-- 确定增强span的service.name及资源属性来源，不默认套用ICAgent自身身份。
+- 对九类事件分别从 `AgentsightEvent.resource_id`、`AgentsightEvent.resource_type` 读取
+  `gen_ai.resource.id`、`gen_ai.resource.type`。两项均为可空的只读 UTF-8 字符串，
+  需在 `agentsight_free_event` 前复制，后续转换和重试使用副本。不要从 `payload_json` 读取这两项。
+- 缺失时省略对应属性，保留已关联事件。使用旧 marker 时两项可能同时为 NULL。
+  子进程的 PID/TID 保持行为发生时的值，资源信息沿用所属 Worker。
+- 确定增强span的service.name及其他资源属性来源，不默认套用ICAgent自身身份。
 - 明确节点、容器、业务、租户信息来源和缺失时策略，不猜标签。
 - 不能用get_stats的当前target_pid/generation覆盖旧队列事件身份或子进程身份。
 - 当前事件没有完整原始OTel Resource、租户信息和事件级target_generation；不能要求

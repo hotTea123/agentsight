@@ -24,7 +24,7 @@ int main(int argc, char **argv)
         int fd = open(argv[4], O_RDONLY);
         assert(fd >= 0);
         assert(as_inspect_elf(fd, &marker) == 0);
-        assert(marker.symbols == 0xf0 && marker.python_version == 0);
+        assert(marker.symbols == 0x1f0 && marker.python_version == 0);
         close(fd);
     }
     close(a); close(b); close(c);

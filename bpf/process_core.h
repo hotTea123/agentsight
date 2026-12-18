@@ -16,6 +16,7 @@ struct as_core_config {
 	uint64_t context_copy_offset;
 	uint64_t context_run_offset;
 	uint32_t symbol_mask;
+	uint32_t marker_resource;
 	const char *procfs_root;
 	uint64_t event_mask;
 };
@@ -24,4 +25,5 @@ int as_core_open(const struct as_core_config *, as_core_output_fn, void *);
 int as_core_poll(int timeout_ms, int wake_fd);
 void as_core_close(void);
 int as_core_target_changed(void);
+int as_core_resource(void *out, size_t size);
 #endif

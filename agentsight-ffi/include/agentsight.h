@@ -1,4 +1,4 @@
-/* AgentSight tool-span evidence ABI v4. See README.md for ownership and threading rules. */
+/* AgentSight tool-span evidence ABI v5. See README.md for ownership and threading rules. */
 
 #ifndef AGENTSIGHT_H
 #define AGENTSIGHT_H
@@ -11,7 +11,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-#define AGENTSIGHT_ABI_VERSION 4
+#define AGENTSIGHT_ABI_VERSION 5
 
 #define AGENTSIGHT_EVENT_FILE_OPEN 1
 
@@ -108,7 +108,7 @@ typedef struct AgentsightHandle AgentsightHandle;
 
 /**
  * Immutable owned event. Release exactly once with agentsight_free_event.
- * IDs are bytes in network order, NOT strings. JSON retains operation details.
+ * trace_id and parent_span_id are network-order byte arrays. JSON retains operation details.
  */
 typedef struct AgentsightEvent {
   uint32_t struct_size;
@@ -143,6 +143,14 @@ typedef struct AgentsightEvent {
    */
   uint32_t payload_json_len;
   uint32_t reserved;
+  /**
+   * gen_ai.resource.id. Nullable, read-only NUL-terminated UTF-8 until free_event.
+   */
+  const char *resource_id;
+  /**
+   * gen_ai.resource.type. Same ownership as resource_id. Copy before free_event.
+   */
+  const char *resource_type;
 } AgentsightEvent;
 
 /**

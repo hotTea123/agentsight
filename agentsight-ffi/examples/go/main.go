@@ -37,8 +37,8 @@ func run() (result error) {
 	if *seconds <= 0 {
 		return fmt.Errorf("seconds must be positive")
 	}
-	if C.agentsight_abi_version() != 4 || C.agentsight_abi_version() != C.AGENTSIGHT_ABI_VERSION {
-		return fmt.Errorf("AgentSight ABI v4 is required")
+	if C.agentsight_abi_version() != 5 || C.agentsight_abi_version() != C.AGENTSIGHT_ABI_VERSION {
+		return fmt.Errorf("AgentSight ABI v5 is required")
 	}
 	var h *C.AgentsightHandle
 	if rc := C.agentsight_init(&h); rc != 0 {
@@ -120,11 +120,24 @@ func run() (result error) {
 				parentID := C.GoBytes(unsafe.Pointer(&event.parent_span_id[0]), 8)
 				eventType, flags := uint32(event.event_type), uint32(event.trace_flags)
 				pid, tid := uint32(event.pid), uint32(event.tid)
+				var resourceID, resourceType string
+				if event.resource_id != nil {
+					resourceID = C.GoString(event.resource_id)
+				}
+				if event.resource_type != nil {
+					resourceType = C.GoString(event.resource_type)
+				}
 				wallTime, duration := uint64(event.wall_time_ns), uint64(event.duration_ns)
 				C.agentsight_free_event(event)
 				// These are copied values. A real host converts them into a NEW child span.
 				fmt.Printf("type=%d trace_id=%x parent_span_id=%x flags=%d pid=%d tid=%d wall_time_ns=%d duration_ns=%d\n",
 					eventType, traceID, parentID, flags, pid, tid, wallTime, duration)
+				if resourceID != "" {
+					fmt.Printf("gen_ai.resource.id=%q\n", resourceID)
+				}
+				if resourceType != "" {
+					fmt.Printf("gen_ai.resource.type=%q\n", resourceType)
+				}
 				fmt.Println(string(payload))
 			}
 		}

@@ -119,7 +119,8 @@ async def exercise(args):
     from openjiuwen.extensions.observability.span_context import get_current_tool_span
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-    processor = AgentSightSpanProcessor(str(args.marker))
+    resource_id = 'worker-"甲"'
+    processor = AgentSightSpanProcessor(str(args.marker), resource_id=resource_id, resource_type="workflow")
     assert processor.available
     exporter = InMemorySpanExporter()
     init_observability(ObservabilityConfig(service_name="filter-check", backend="otlp"),
@@ -170,7 +171,10 @@ async def exercise(args):
             assert len(data) == stats["enqueued"] == stats["delivered"]
             assert not any(stats[k] for k in ("invalid", "dropped", "backend_errors", "kernel_ring_dropped", "aggregate_overflow"))
             assert all((r["trace_id"], r["parent_span_id"]) == identity for r in data)
+            assert all((r["resource_id"], r["resource_type"]) == (resource_id, "workflow") for r in data)
             events = [r["payload"] for r in data]
+            assert all(not {"resource_id", "resource_type", "gen_ai.resource.id", "gen_ai.resource.type"} & p.keys()
+                       for p in events)
             verify(events, label)
             child = Counter(p["event"] for p in events if p["agentsight_correlation_source"] == "process")
             results[label] = dict(types=Counter(p["event"] for p in events), child=child, stats=stats)
