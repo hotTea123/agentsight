@@ -5,6 +5,7 @@
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 #include <time.h>
 
@@ -47,7 +48,9 @@ static void drain(AgentsightHandle *h)
         assert(clock_gettime(CLOCK_MONOTONIC, &received) == 0);
         for (int i = 0; i < count; ++i) {
             const AgentsightEvent *e = events[i];
-            printf("{\"schema_version\":%u,\"event_type\":%u,\"wall_time_ns\":%llu,\"timestamp_ns\":%llu,\"duration_ns\":%llu,\"received_ns\":%llu,\"trace_id\":\"",
+            printf("{\"pid\":%u,\"tid\":%u,\"trace_flags\":%u,\"payload_json_len\":%u,",
+                   e->pid, e->tid, e->trace_flags, e->payload_json_len);
+            printf("\"schema_version\":%u,\"event_type\":%u,\"wall_time_ns\":%llu,\"timestamp_ns\":%llu,\"duration_ns\":%llu,\"received_ns\":%llu,\"trace_id\":\"",
                    e->schema_version, e->event_type, (unsigned long long)e->wall_time_ns, (unsigned long long)e->timestamp_ns,
                    (unsigned long long)e->duration_ns, received.tv_sec * 1000000000ULL + received.tv_nsec);
             for (unsigned j = 0; j < 16; j++) printf("%02x", e->trace_id[j]);
@@ -64,6 +67,75 @@ static void drain(AgentsightHandle *h)
     }
 }
 
+/* One line per request and one JSON acknowledgement, interleaved with events.
+ * A paused consumer never reads the eventfd. The producer and stats stay live. */
+static void snapshot(AgentsightHandle *h)
+{
+    AgentsightStats s;
+    check(h, agentsight_get_stats(h, &s, sizeof(s)));
+    printf(",\"stats\":{\"state\":%u,\"target_pid\":%d,\"target_error\":%d",
+           s.state, s.target_pid, s.target_error);
+#define FIELD(name) printf(",\"" #name "\":%llu", (unsigned long long)s.name)
+    FIELD(abi_version); FIELD(supported_counters); FIELD(target_state);
+    FIELD(target_generation); FIELD(target_start_ticks); FIELD(adaptation_method);
+    FIELD(discovery_scans); FIELD(discovery_errors); FIELD(attach_attempts);
+    FIELD(attach_failures); FIELD(target_detaches); FIELD(received_records);
+    FIELD(queued_events); FIELD(queued_bytes); FIELD(filtered_records);
+    FIELD(invalid_records); FIELD(enqueued_events); FIELD(delivered_events);
+    FIELD(queue_dropped_events); FIELD(output_dropped_records);
+    FIELD(kernel_ring_dropped); FIELD(aggregate_overflow);
+    FIELD(backend_errors); FIELD(backend_diagnostics);
+#undef FIELD
+    putchar('}');
+}
+
+static int control(AgentsightHandle *h)
+{
+    int fd = agentsight_get_eventfd(h);
+    check(h, fd);
+    struct pollfd fds[] = {{STDIN_FILENO, POLLIN, 0}, {fd, POLLIN, 0}};
+    char line[4200];
+    setvbuf(stdin, NULL, _IONBF, 0);
+    printf("{\"op\":\"init\",\"pid\":%d,\"uid\":%u,\"abi\":%u}\n",
+           (int)getpid(), (unsigned)geteuid(), agentsight_abi_version());
+    fflush(stdout);
+    for (;;) {
+        int n = poll(fds, 2, 30000);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0 || (fds[0].revents & (POLLERR | POLLNVAL))) break;
+        if (fds[1].revents & POLLIN) drain(h);
+        if (!(fds[0].revents & (POLLIN | POLLHUP))) continue;
+        if (!fgets(line, sizeof(line), stdin) || !strchr(line, '\n')) break;
+        line[strcspn(line, "\n")] = 0;
+        int rc = 0;
+        char *arg = strchr(line, ' ');
+        if (arg) *arg++ = 0;
+        if (!strcmp(line, "set")) rc = agentsight_set_config(h, arg);
+        else if (!strcmp(line, "start")) rc = agentsight_start(h);
+        else if (!strcmp(line, "stop")) rc = agentsight_stop(h);
+        else if (!strcmp(line, "pause")) fds[1].fd = -1;
+        else if (!strcmp(line, "resume")) { fds[1].fd = fd; drain(h); }
+        else if (!strcmp(line, "drain")) drain(h);
+        else if (!strcmp(line, "quit")) break;
+        else if (strcmp(line, "stats")) break;
+
+        char error[4096] = {0};
+        if (rc < 0) agentsight_get_last_error(h, error, sizeof(error));
+        printf("{\"op\":\"%s\",\"rc\":%d,\"error\":", line, rc);
+        json_string(error);
+        snapshot(h);
+        puts("}");
+        fflush(stdout);
+    }
+    check(h, agentsight_stop(h));
+    drain(h);
+    printf("{\"op\":\"closed\"");
+    snapshot(h);
+    int rc = agentsight_free(h);
+    printf(",\"rc\":%d}\n", rc);
+    return rc != 0;
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
@@ -71,6 +143,7 @@ int main(int argc, char **argv)
     assert(agentsight_abi_version() == AGENTSIGHT_ABI_VERSION);
     AgentsightHandle *h = NULL;
     check(h, agentsight_init(&h));
+    if (!strcmp(argv[1], "--control")) return control(h);
     check(h, agentsight_set_config(h, argv[1]));
     check(h, agentsight_start(h));
     AgentsightHandle *second = NULL;
